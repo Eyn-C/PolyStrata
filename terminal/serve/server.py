@@ -404,6 +404,7 @@ from serve.server_parts.http_handler import (  # noqa: F401  (moved out of serve
     structured_chunks,
 )
 from serve.server_parts.launcher import (  # noqa: F401  (moved out of serve/server.py, file split)
+    CUDA_PREENCODE_RESIDENT_MIN_VRAM_MIB,
     DARWIN_SMALL_RAM_VISION_MAX_BYTES,
     VISION_NO_RESERVE_BY_DEFAULT,
     VISION_ON_DEMAND_AMD_BY_DEFAULT,
@@ -12055,6 +12056,7 @@ class Service:
         self.max_queue: int | None = None
         self.queue_timeout_s: float | None = None
         self.admission_reserved = 0
+        self._inference_owners: collections.Counter = collections.Counter()
         self.admission_rejected = 0
         self.queue_timeouts = 0
         self.client_disconnect_cancels = 0
@@ -13202,7 +13204,7 @@ class Service:
             row["outcome"] = outcome
         self.terminal_events.append(row)
 
-    def reserve_inference(self) -> bool | None:
+    def reserve_inference(self, owner=None) -> bool | None:
         """Reserve one bounded HTTP inference call before response headers are written."""
         with self.status_lock:
             if self.draining:
@@ -13212,11 +13214,19 @@ class Service:
                 self.admission_rejected += 1
                 return False
             self.admission_reserved += 1
+            if owner is not None:
+                self._inference_owners[owner] += 1
             return True
 
-    def release_inference(self) -> None:
+    def release_inference(self, owner=None) -> None:
         with self.admission_changed:
             self.admission_reserved -= 1
+            if owner is not None:
+                rem = self._inference_owners.get(owner, 0) - 1
+                if rem > 0:
+                    self._inference_owners[owner] = rem
+                else:
+                    self._inference_owners.pop(owner, None)
             self.admission_changed.notify_all()
 
     def note_client_disconnect(self, cancel: threading.Event) -> None:
@@ -14055,6 +14065,9 @@ class Service:
                 except Exception as e:                 # tried again at the next turn; the thread keeps running
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
+
+    def log_vision_preencode_status(self) -> None:
+        vision_preencode.log_status(self)
 
     @staticmethod
     def _engine_gpu_pcis(eng) -> str:
@@ -15035,14 +15048,12 @@ class Service:
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
                 "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
 
-    def queued_requests(self) -> int:
-        """Current count of requests waiting for an engine slot or FIFO turn."""
-        with self.status_lock:
-            status_queued = max(0, int(self.status.get("queued") or 0))
-            term_queued = sum(
-                1 for row in self.terminal_requests.values()
-                if row.get("state") in ("queued", "waiting")
-            )
+    def _queued_requests_locked(self) -> int:
+        status_queued = max(0, int(self.status.get("queued") or 0))
+        term_queued = sum(
+            1 for row in self.terminal_requests.values()
+            if row.get("state") in ("queued", "waiting")
+        )
         queued = max(status_queued, term_queued)
         if queued == 0 and getattr(self.engine, "batch", 0):
             admitting = max(0, int(getattr(self.engine, "admitting", 0) or 0))
@@ -15050,19 +15061,19 @@ class Service:
             queued = max(admitting, waiting)
         return queued
 
-    def slots_status(self, *, queued: int | None = None) -> list[dict]:
-        """GET /slots (and /v1/status): per-slot llama.cpp-compatible status with explicit phase,
-        prefill progress counts, and server queue depth."""
+    def queued_requests(self) -> int:
+        """Current count of requests waiting for an engine slot or FIFO turn."""
+        with self.status_lock:
+            return self._queued_requests_locked()
+
+    def _slots_status_locked(self, status_dict: dict, queued: int) -> list[dict]:
         loaded = not hasattr(self.engine, "alive") or self.engine.alive()
         if not loaded:
             return []
-        with self.status_lock:
-            busy = bool(self.status.get("busy"))
-            first_token = self.status.get("first_token")
-            in_use = int(self.status.get("prompt_tokens") or 0)
-            status_phase = self.status.get("phase")
-        if queued is None:
-            queued = self.queued_requests()
+        busy = bool(status_dict.get("busy"))
+        first_token = status_dict.get("first_token")
+        in_use = int(status_dict.get("prompt_tokens") or 0)
+        status_phase = status_dict.get("phase")
         n_ctx = self.reported_ctx()
         has_entries = hasattr(self.engine, "_slot_status_entries")
         has_batch_view = bool(getattr(self.engine, "batch", 0)) and hasattr(self.engine, "slots_view")
@@ -15149,6 +15160,18 @@ class Service:
             "prefill_total": prefill_total,
             "queued_requests": queued,
         }]
+
+    def slots_status(self, *, queued: int | None = None) -> list[dict]:
+        """GET /slots (and /v1/status): per-slot llama.cpp-compatible status with explicit phase,
+        prefill progress counts, and server queue depth."""
+        loaded = not hasattr(self.engine, "alive") or self.engine.alive()
+        if not loaded:
+            return []
+        with self.status_lock:
+            status_dict = dict(self.status)
+            if queued is None:
+                queued = self._queued_requests_locked()
+            return self._slots_status_locked(status_dict, queued)
 
     def supports_constrained_decoding(self) -> bool:
         """True when the engine advertises `grammar=1`, is not a split/Hy4 engine, and the env kill switch is off."""
@@ -15421,6 +15444,7 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
+        dedup, concurrent_encode = self.vision_preencode_capabilities()
         cd = self.supports_constrained_decoding()
         queued = self.queued_requests()
         eng_info = getattr(self.engine, "info", None) or {}
@@ -15449,7 +15473,8 @@ class Service:
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "vision_shm": bool(self.vision_shm_input_enabled() and (True if loopback is None else loopback)),
-            "linger_frame_dedup": bool(vision_preencode.enabled() and bool(self.api_key) and images),
+            "linger_frame_dedup": dedup,
+            "vision_concurrent_encode": concurrent_encode,
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
@@ -15482,35 +15507,9 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def v1_loads(self) -> dict:
+    def v1_loads(self, *, owner=None, session_invalid: bool = False) -> dict:
         """GET /v1/loads: non-blocking idle/load probe for proactive clients (e.g. Skydive HOL-blocking guard)."""
-        with self.status_lock:
-            s = dict(self.status)
-            busy = bool(s.get("busy"))
-            live_count = len(self.live_reqs)
-            real_pending = int(getattr(self, "real_requests_pending", 0) or 0)
-            adm_reserved = int(getattr(self, "admission_reserved", 0) or 0)
-        queued = self.queued_requests()
-        running = live_count if live_count else int(busy)
-        in_flight = max(running, real_pending, max(0, adm_reserved - queued))
-        slots_raw = self.slots_status(queued=queued)
-        slots = [
-            {
-                "id": int(sl["id"]),
-                "phase": str(sl["phase"]),
-                "is_processing": bool(sl["is_processing"]),
-            }
-            for sl in slots_raw
-        ]
-        all_slots_idle = all((not sl["is_processing"]) and sl["phase"] == "idle" for sl in slots)
-        idle = (in_flight == 0) and (queued == 0) and (not busy) and all_slots_idle
-        return {
-            "in_flight": in_flight,
-            "queued": queued,
-            "busy": busy,
-            "idle": idle,
-            "slots": slots,
-        }
+        return vision_preencode.build_v1_loads(self, owner=owner, session_invalid=session_invalid)
 
     def _tpl_cache_put(self, cache: collections.OrderedDict, key, value, limit: int = 8) -> None:
         with self._prompt_cache_lock:
@@ -16314,16 +16313,26 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _concurrent_vision_encode_enabled(self) -> bool:
-        """Opt-in concurrent GPU vision encoding (`STRATA_VISION_CONCURRENT_ENCODE=1`).
-        Never active on macOS, elastic vision, or CPU-only vision."""
-        return (
-            os.environ.get("STRATA_VISION_CONCURRENT_ENCODE") == "1"
-            and sys.platform != "darwin"
-            and self.vision is not None
-            and not getattr(self.vision, "elastic", False)
-            and not getattr(self.vision, "cpu_only", False)
+    def vision_preencode_status(self, *, vision=vision_preencode._UNSET) -> tuple[bool, str | None]:
+        return vision_preencode.preencode_status(self, vision=vision)
+
+    def vision_preencode_capabilities(self) -> tuple[bool, bool]:
+        return vision_preencode.capabilities(self)
+
+    def vision_preencode_available(self) -> bool:
+        return self.vision_preencode_status()[0]
+
+    def vision_concurrent_preencode_available(self) -> bool:
+        return self.vision_preencode_capabilities()[1]
+
+    def _concurrent_vision_encode_status(self, *, vision=vision_preencode._UNSET) -> tuple[bool, str | None]:
+        return vision_preencode.concurrent_status(
+            self, vision=vision, darwin_ram_fn=_darwin_total_ram_bytes,
+            darwin_small_ram_max=DARWIN_SMALL_RAM_VISION_MAX_BYTES,
         )
+
+    def _concurrent_vision_encode_enabled(self) -> bool:
+        return self._concurrent_vision_encode_status()[0]
 
     def _probe_prefix_supported(self) -> bool:
         return (
@@ -16458,18 +16467,20 @@ class Service:
     def _encode_vision_items(self, norm_items: list[tuple[bytes, str, str]], indices: list[int],
                              keep_objs: list, cancel, telemetry: dict,
                              holding_fifo: bool = False,
-                             held_shm: list | None = None, held_temps: list | None = None) -> dict[int, tuple]:
+                             held_shm: list | None = None, held_temps: list | None = None,
+                             allow_quiesce: bool = True) -> dict[int, tuple]:
         """Encode only `indices` of `norm_items`, respecting quiesce / concurrent-encode rules."""
         if not indices:
             return {}
         self._wait_vision_ready(cancel=cancel)
+        vision = self.vision
         concurrent = self._concurrent_vision_encode_enabled()
-        use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
+        use_quiesce = allow_quiesce and (not concurrent) and (not getattr(vision, "cpu_only", False))
         # Honor monkeypatched/overridden encode_all in tests; use encode_prepared for default Vision to avoid re-hashing.
         use_prepared = (
-            hasattr(self.vision, "encode_prepared")
-            and type(self.vision).encode_all is Vision.encode_all
-            and "encode_all" not in getattr(self.vision, "__dict__", {})
+            hasattr(vision, "encode_prepared")
+            and type(vision).encode_all is Vision.encode_all
+            and "encode_all" not in getattr(vision, "__dict__", {})
         )
 
         def _do_encode() -> dict[int, tuple]:
@@ -16480,15 +16491,15 @@ class Service:
                     if cancel is not None and cancel.is_set():
                         raise ClientGone()
                     data, key32, _ = norm_items[idx]
-                    res = self.vision.encode_prepared(
+                    res = vision.encode_prepared(
                         data, key32, keep=kept, held_shm=held_shm, held_temps=held_temps,
                     )
                     out_map[idx] = res
                     kept.append(res[0])
             else:
                 sub_sources = [norm_items[idx][0] for idx in indices]
-                enc = (self.vision.encode_all(sub_sources, cancel) if hasattr(self.vision, "encode_all")
-                       else [self.vision.encode(src) for src in sub_sources])
+                enc = (vision.encode_all(sub_sources, cancel) if hasattr(vision, "encode_all")
+                       else [vision.encode(src) for src in sub_sources])
                 for idx, res in zip(indices, enc):
                     obj = res[0]
                     if held_shm is not None and isinstance(obj, VisionShmEntry):
@@ -16498,10 +16509,10 @@ class Service:
             return out_map
 
         if concurrent:
-            if hasattr(self.vision, "alive") and not self.vision.alive():
+            if hasattr(vision, "alive") and not vision.alive():
                 turn_ctx = contextlib.nullcontext() if holding_fifo else self._turn(cancel)
                 with turn_ctx:
-                    if not self.vision.alive():
+                    if not vision.alive():
                         self._vision_up(cancel)
             try:
                 return _do_encode()
@@ -16519,9 +16530,9 @@ class Service:
                 encode_ok = False
                 try:
                     need_up = not all(
-                        self.vision.lookup_emb_cached(norm_items[idx][1]) is not None
+                        vision.lookup_emb_cached(norm_items[idx][1]) is not None
                         for idx in indices
-                    ) if hasattr(self.vision, "lookup_emb_cached") else True
+                    ) if hasattr(vision, "lookup_emb_cached") else True
                     if need_up:
                         self._vision_up(cancel)
                     try:
@@ -18272,8 +18283,10 @@ class Service:
             if ka is not None:
                 ka.release()
 
-    @staticmethod
-    def _normalize_msg_content(content) -> str:
+    _canonical_image_digest_ref = staticmethod(vision_preencode.canonical_image_digest_ref)
+
+    @classmethod
+    def _normalize_msg_content(cls, content) -> str:
         """Canonical text and image-source representation of a message's content for exact prefix matching."""
         if content is None:
             return ""
@@ -18295,7 +18308,7 @@ class Service:
                     if src is None:
                         iu = p.get("image_url")
                         src = iu.get("url") if isinstance(iu, dict) else iu
-                    images.append(str(src or ""))
+                    images.append(cls._canonical_image_digest_ref(src))
             base = "".join(texts).strip()
             return base + ("\n\x01" + "\x01".join(images) if images else "")
         return ""

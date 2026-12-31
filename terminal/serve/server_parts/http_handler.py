@@ -1168,11 +1168,13 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 has_images = svc.vision is not None or svc.has_vision()
-                dedup = bool(_srv().vision_preencode.enabled() and bool(svc.api_key) and has_images)
+                dedup, concurrent_encode = svc.vision_preencode_capabilities()
                 vshm = bool(svc.vision_shm_input_enabled() and self._is_loopback_client())
                 hdrs = {}
                 if dedup:
                     hdrs["X-Linger-Frame-Dedup"] = "1"
+                if concurrent_encode:
+                    hdrs["X-Vision-Concurrent-Encode"] = "1"
                 if vshm:
                     hdrs["X-Skydive-Vision-Shm"] = "1"
                 self._json(
@@ -1180,6 +1182,7 @@ def make_handler(svc: Service):
                     {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                      "images": has_images, "api_key": bool(svc.api_key),
                      "linger_frame_dedup": dedup,
+                     "vision_concurrent_encode": concurrent_encode,
                      "vision_shm": vshm,
                      "image_generation": svc.images is not None, "api_monitor": svc.api_monitor,
                      "cvec": dict(_srv().CVEC_STATE),
@@ -1243,18 +1246,20 @@ def make_handler(svc: Service):
                     self._json(200, svc.slots_status())
             elif path == "/v1/status":
                 if self._authorized():
-                    has_images = svc.vision is not None or svc.has_vision()
-                    dedup = bool(_srv().vision_preencode.enabled() and bool(svc.api_key) and has_images)
-                    vshm = bool(svc.vision_shm_input_enabled() and self._is_loopback_client())
+                    body = svc.v1_status(loopback=self._is_loopback_client())
                     hdrs = {}
-                    if dedup:
+                    if body.get("linger_frame_dedup"):
                         hdrs["X-Linger-Frame-Dedup"] = "1"
-                    if vshm:
+                    if body.get("vision_concurrent_encode"):
+                        hdrs["X-Vision-Concurrent-Encode"] = "1"
+                    if body.get("vision_shm"):
                         hdrs["X-Skydive-Vision-Shm"] = "1"
-                    self._json(200, svc.v1_status(loopback=self._is_loopback_client()), headers=hdrs or None)
+                    self._json(200, body, headers=hdrs or None)
             elif path == "/v1/loads":
                 if self._authorized():
-                    self._json(200, svc.v1_loads())
+                    headers = getattr(self, "headers", None) or {}
+                    loads_owner, session_invalid = _srv().vision_preencode.parse_optional_scope(headers)
+                    self._json(200, svc.v1_loads(owner=loads_owner, session_invalid=session_invalid))
             elif path in ("/api/models", "/api/models/current"):
                 if self._authorized():
                     models = svc.models()
@@ -1356,9 +1361,16 @@ def make_handler(svc: Service):
             if classifier:
                 path = "/v1/chat/completions"
             reserved = False
+            inference_owner = None
             try:
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                    reserved = svc.reserve_inference()
+                    headers = getattr(self, "headers", None) or {}
+                    inference_owner, _ = _srv().vision_preencode.parse_optional_scope(headers)
+                    reserved = (
+                        svc.reserve_inference(owner=inference_owner)
+                        if inference_owner is not None
+                        else svc.reserve_inference()
+                    )
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
                                  "message": "this instance is draining; retry against the next instance"}
@@ -1527,17 +1539,28 @@ def make_handler(svc: Service):
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
                     headers = getattr(self, "headers", None) or {}
+                    hydrated_blobs: dict[str, bytes] | None = None
                     if self._ephemeral_skip is None and _srv().vision_preencode._header(headers, "x-skydive-frames") == "1":
                         if not _srv().vision_preencode.enabled() or svc.vision is None:
                             return self._json(409, {"missingKeys": [], "error": "frame cache unavailable"})
                         if not getattr(svc, "api_key", ""):
                             return self._json(409, {"missingKeys": [], "error": "frame cache requires --api-key"})
-                        missing = svc.vision.frame_store.hydrate(_srv().vision_preencode.scope(headers), req.get("messages"))
+                        owner = _srv().vision_preencode.scope(headers)
+                        if req.get("strata_mcp") is True:
+                            missing = svc.vision.frame_store.hydrate(owner, req.get("messages"))
+                        else:
+                            hydrated_blobs = {}
+                            missing = svc.vision.frame_store.hydrate(
+                                owner, req.get("messages"), prefetched_out=hydrated_blobs
+                            )
                         if missing:
                             return self._json(409, {"missingKeys": missing})
                     if decision is not None:
                         self.cancel._strata_decision = decision
-                    self._openai(req)
+                    if hydrated_blobs:
+                        self._openai(req, prefetched_frames=hydrated_blobs)
+                    else:
+                        self._openai(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
@@ -1613,7 +1636,10 @@ def make_handler(svc: Service):
                 if self.held is not None:
                     self.held.close()                        # #38: the model is free to switch
                 if reserved:
-                    svc.release_inference()
+                    if inference_owner is not None:
+                        svc.release_inference(owner=inference_owner)
+                    else:
+                        svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
                 if self.cancel_event is not None:
                     with svc.status_lock:
@@ -1891,20 +1917,23 @@ def make_handler(svc: Service):
                 out[src] = raw_bytes
             return out
 
-        def _no_local_images(self, messages):
+        def _no_local_images(self, messages, allowed_refs: dict[str, bytes] | None = None):
             """Local filesystem image paths are disabled over the HTTP API by default (even for non-browser clients
             that omit Origin) so an HTTP caller cannot read or probe arbitrary files on this computer.  Foreign
             origins are always refused.  When explicitly opted in via svc.image_dirs (--allow-image-dir /
             allow_image_dirs), same-origin, trusted-origin, and non-browser clients may reference regular files
-            strictly inside those resolved directories.  data:, http(s)://, strata-tool-media:, and vision_shm://
-            references pass here (http(s) URLs are SSRF-checked in Vision.download; strata-tool-media: is confined
-            to mcp.media_dir; vision_shm:// is gated by _prefetch_vision_shm to authenticated loopback requests).
-            Raises ValueError (HTTP 400)."""
+            strictly inside those resolved directories.  data:, http(s)://, strata-tool-media:, vision_shm://, and
+            request-hydrated linger-blob:// references pass here (http(s) URLs are SSRF-checked in Vision.download;
+            strata-tool-media: is confined to mcp.media_dir; vision_shm:// is gated by _prefetch_vision_shm to
+            authenticated loopback requests; linger-blob:// passes only when hydrated into allowed_refs for this
+            authenticated request).  Raises ValueError (HTTP 400)."""
             srv = _srv()
             foreign = self._foreign_origin()
             allowed_dirs = None
             for src in srv.images_of(messages):
                 if srv._is_data_url(src) or srv._is_http_url(src):
+                    continue
+                if allowed_refs and src in allowed_refs and not foreign:
                     continue
                 if (srv._is_tool_media_ref(src) or srv._is_vision_shm_url(src)) and not foreign:
                     continue
@@ -2029,7 +2058,7 @@ def make_handler(svc: Service):
                 raise _srv().ClientGone()
             self.held.enter_context(svc._interactive_preempt())
 
-        def _openai(self, req):
+        def _openai(self, req, prefetched_frames: dict[str, bytes] | None = None):
             ephemeral_skip = getattr(self, "_ephemeral_skip", None)
             self._ephemeral_skip = None
             ephemeral_skip_reason, ephemeral_pin_name = ephemeral_skip if ephemeral_skip is not None else (None, None)
@@ -2097,10 +2126,11 @@ def make_handler(svc: Service):
                 _srv().bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
                 messages, tools, kw = _srv().openai_to_messages(req)
                 _srv().require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
-                self._no_local_images(messages)
+                self._no_local_images(messages, allowed_refs=prefetched_frames)
                 prefetched_shm = self._prefetch_vision_shm(messages)
                 if prefetched_shm is None:
                     return
+                prefetched_images = {**(prefetched_frames or {}), **prefetched_shm}
                 no_tools = _srv().tool_choice_of(req.get("tool_choice"))[0] == "none"
                 prompt_tools = tools
                 active_tools = None if no_tools else tools
@@ -2178,7 +2208,7 @@ def make_handler(svc: Service):
                 _srv().check_request_sampling(req)                       # ... and a sampling field of the wrong type
                 ids, thinking, max_new = svc.prepare(
                     messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel,
-                    prefetched_images=prefetched_shm,
+                    prefetched_images=prefetched_images,
                 )
                 decision = getattr(cancel, "_strata_decision", None)
                 if decision is not None:
