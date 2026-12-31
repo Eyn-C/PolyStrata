@@ -342,6 +342,7 @@ DenseTc::DenseTc(bool keep_scratch) noexcept {
 
 DenseTc::~DenseTc() {
     clear_prefill_grp_weights();
+    clear_transient_layer_ws_tma(/*free_buf=*/true);
     kept_ = false;
     kept_q8_act_bytes_ = 0;
     release();
@@ -751,6 +752,9 @@ void DenseTc::release() noexcept {
         q8_wgrp_scratch_ = nullptr;
         q8_wgrp_scratch_bytes_ = 0;
     }
+    // Per-layer transient WS-TMA weight scratch is ALWAYS freed after prefill (0 B permanent Decode VRAM),
+    // even when reserve() kept the baseline activation/BF16 buffers (kept_ == true).
+    clear_transient_layer_ws_tma(/*free_buf=*/true);
     // Requantized weight tiles are ALWAYS temporary prefill scratch (0 bytes permanent Decode VRAM),
     // even when reserve() kept the small activation/BF16 buffers (kept_ == true).
     if (q8_req_w_) {
@@ -1015,6 +1019,133 @@ bool DenseTc::has_prefill_grp(const void* w_planes) const noexcept {
     return w_planes != nullptr && prefill_grp_map_.find(w_planes) != prefill_grp_map_.end();
 }
 
+const std::unordered_map<const void*, DenseTc::PrefillGrpEntry>* DenseTc::active_ws_tma_grp_map() const noexcept {
+    if (!prefill_grp_map_.empty() && prefill_q8::ws_tma_i8_enabled()) return &prefill_grp_map_;
+    if (!transient_grp_map_.empty() && prefill_q8::ws_tma_i8_device_supported() &&
+        prefill_q8::q8_tma_bk64_enabled() && prefill_q8::q8_prefill_grp_explicit_mode() != 32) {
+        return &transient_grp_map_;
+    }
+    return nullptr;
+}
+
+bool DenseTc::prepare_transient_layer_ws_tma(const PrefillGrpSpec* specs, int count, int gsize,
+                                             void* stream) noexcept {
+    transient_grp_map_.clear();
+    if (!sm80_ || !enabled() || !specs || count <= 0 || gsize != 1 ||
+        !prefill_q8::ws_tma_i8_device_supported() || !prefill_q8::q8_tc_enabled() ||
+        !prefill_q8::q8_tma_bk64_enabled() || prefill_q8::q8_prefill_grp_explicit_mode() == 32 ||
+        !prefill_grp_map_.empty()) {
+        return false;
+    }
+    try {
+        struct Pending {
+            PrefillGrpSpec spec;
+            size_t codes_off = 0;
+            size_t scales_off = 0;
+        };
+        constexpr size_t kCapBytes = size_t(48) << 20;  // 48 MiB hard ceiling (GDN ~34.1 MiB, QSA ~16.1-28 MiB)
+        constexpr size_t kAlign = 256u;
+        const auto align256 = [](size_t v) noexcept -> size_t {
+            constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+            if (v > kMaxSz - (kAlign - 1u)) return 0u;
+            return (v + (kAlign - 1u)) & ~size_t(kAlign - 1u);
+        };
+
+        std::vector<Pending> todo;
+        todo.reserve(static_cast<size_t>(count));
+        std::unordered_set<const void*> seen;
+        seen.reserve(static_cast<size_t>(count));
+        size_t total_bytes = 0;
+
+        for (int i = 0; i < count; ++i) {
+            const PrefillGrpSpec& s = specs[i];
+            if (!s.w_planes || (reinterpret_cast<uintptr_t>(s.w_planes) & 15u) != 0u) continue;
+            if (s.n_in < 1024 || (s.n_in % 128) != 0) continue;
+            if (!(s.n_out >= 512 || (s.allow_narrow_seg && s.n_out >= 32))) continue;
+            if (!seen.insert(s.w_planes).second) continue;
+
+            const size_t raw_codes = static_cast<size_t>(s.n_out) * static_cast<size_t>(s.n_in);
+            const size_t raw_sc = prefill_q8::weight_scales_bytes_ws_grp(s.n_out, s.n_in, 1);
+            if (raw_codes == 0 || raw_sc == 0) continue;
+            const size_t code_bytes = align256(raw_codes);
+            const size_t sc_bytes = align256(raw_sc);
+            if (code_bytes == 0 || sc_bytes == 0) return false;
+            if (code_bytes > kCapBytes || sc_bytes > kCapBytes - code_bytes) return false;
+            const size_t entry_bytes = code_bytes + sc_bytes;
+            if (entry_bytes > kCapBytes - total_bytes) return false;
+
+            const size_t c_off = total_bytes;
+            const size_t sc_off = total_bytes + code_bytes;
+            total_bytes += entry_bytes;
+            todo.push_back({s, c_off, sc_off});
+        }
+        if (todo.empty() || total_bytes == 0 || total_bytes > kCapBytes) return false;
+
+        if (!q8_layer_ws_tma_buf_ || total_bytes > q8_layer_ws_tma_bytes_) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            const size_t avail = effective_free_bytes(free_b, total_b);
+            constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+            const size_t potential = (avail > kMaxSz - q8_layer_ws_tma_bytes_) ? kMaxSz
+                                                                               : (avail + q8_layer_ws_tma_bytes_);
+            constexpr size_t kTransientSafetyMargin = kVramHeadroomBytes + (size_t(32) << 20);
+            if (potential < total_bytes || (potential - total_bytes) < kTransientSafetyMargin) {
+                return false;
+            }
+            if (q8_layer_ws_tma_buf_) {
+                if (stream) (void) cudaStreamSynchronize(cs(stream));
+                (void) cudaFree(q8_layer_ws_tma_buf_);
+                q8_layer_ws_tma_buf_ = nullptr;
+                q8_layer_ws_tma_bytes_ = 0;
+            }
+            void* p = nullptr;
+            if (cudaMalloc(&p, total_bytes) != cudaSuccess || !p) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            q8_layer_ws_tma_buf_ = p;
+            q8_layer_ws_tma_bytes_ = total_bytes;
+        }
+
+        uint8_t* const base = static_cast<uint8_t*>(q8_layer_ws_tma_buf_);
+        transient_grp_map_.reserve(todo.size());
+        for (const Pending& p : todo) {
+            int8_t* dst_codes = reinterpret_cast<int8_t*>(base + p.codes_off);
+            void* dst_scales = static_cast<void*>(base + p.scales_off);
+            prefill_q8::repack_q8_planes_to_grp(p.spec.w_planes, p.spec.n_out, p.spec.n_in, 1,
+                                                dst_codes, dst_scales, stream);
+            transient_grp_map_[p.spec.w_planes] = {
+                dst_codes,
+                dst_scales,
+                p.spec.n_out,
+                p.spec.n_in,
+                1,
+            };
+        }
+        return !transient_grp_map_.empty();
+    } catch (...) {
+        transient_grp_map_.clear();
+        (void) cudaGetLastError();
+        return false;
+    }
+}
+
+void DenseTc::clear_transient_layer_ws_tma(bool free_buf) noexcept {
+    transient_grp_map_.clear();
+    if (free_buf && q8_layer_ws_tma_buf_ != nullptr) {
+        (void) cudaFree(q8_layer_ws_tma_buf_);
+        q8_layer_ws_tma_buf_ = nullptr;
+        q8_layer_ws_tma_bytes_ = 0;
+    }
+}
+
+bool DenseTc::has_transient_ws_tma(const void* w_planes) const noexcept {
+    return w_planes != nullptr && transient_grp_map_.find(w_planes) != transient_grp_map_.end();
+}
+
 bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                                   int n_seg, int n_in, const float* x, int n, void* stream,
                                   const bool* seg_bf16) {
@@ -1023,7 +1154,8 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
     if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
 
     // Path A: SM90+/SM120 warp-specialized BK=128 TMA Dense INT8 (direct FP32 -> grouped/per-row act).
-    if (n >= 256 && (n_in % 128) == 0 && prefill_q8::ws_tma_i8_enabled() && !prefill_grp_map_.empty()) {
+    const auto* active_grp_map = active_ws_tma_grp_map();
+    if (n >= 256 && (n_in % 128) == 0 && active_grp_map != nullptr) {
         int g0 = 0;
         int total_tiles_128 = 0;
         bool all_hit = true;
@@ -1033,8 +1165,8 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
                 all_hit = false;
                 break;
             }
-            const auto it = prefill_grp_map_.find(ws[i]);
-            if (it == prefill_grp_map_.end() || it->second.n_out != n_outs[i] || it->second.n_in != n_in) {
+            const auto it = active_grp_map->find(ws[i]);
+            if (it == active_grp_map->end() || it->second.n_out != n_outs[i] || it->second.n_in != n_in) {
                 all_hit = false;
                 break;
             }
@@ -1112,7 +1244,8 @@ bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* s
     if (q8_act_bytes_ < prefill_q8::act_bytes(n, n_in)) return false;
 
     // Path B: SM90+/SM120 warp-specialized BK=128 TMA Dense INT8 (epoch-cached block-32 -> grouped/per-row repack).
-    if (n >= 256 && (n_in % 128) == 0 && prefill_q8::ws_tma_i8_enabled() && !prefill_grp_map_.empty()) {
+    const auto* active_grp_map = active_ws_tma_grp_map();
+    if (n >= 256 && (n_in % 128) == 0 && active_grp_map != nullptr) {
         int sum_n_out = 0;
         int total_tiles_128 = 0;
         int g0 = 0;
@@ -1125,8 +1258,8 @@ bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* s
             }
             sum_n_out += n_outs[i];
             total_tiles_128 += (n_outs[i] + 127) / 128;
-            const auto it = prefill_grp_map_.find(ws[i]);
-            if (it == prefill_grp_map_.end() || it->second.n_out != n_outs[i] || it->second.n_in != n_in) {
+            const auto it = active_grp_map->find(ws[i]);
+            if (it == active_grp_map->end() || it->second.n_out != n_outs[i] || it->second.n_in != n_in) {
                 all_hit = false;
                 break;
             }
@@ -1221,11 +1354,12 @@ bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_i
         if (n_out < 32 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0u) return false;
         // Path B (single matrix): SM90+/SM120 WS-TMA Dense INT8 (keeps narrow n_out < 512 e.g. hc_down on block-32).
         const int tiles_128 = (n_out + 127) / 128;
+        const auto* active_grp_map = active_ws_tma_grp_map();
         if (n >= 256 && (n_in % 128) == 0 && n_out >= 512 &&
             prefill_q8::ws_tma_i8_grid_eligible(n, tiles_128) &&
-            prefill_q8::ws_tma_i8_enabled() && !prefill_grp_map_.empty()) {
-            const auto it = prefill_grp_map_.find(w);
-            if (it != prefill_grp_map_.end() && it->second.n_out == n_out && it->second.n_in == n_in) {
+            active_grp_map != nullptr) {
+            const auto it = active_grp_map->find(w);
+            if (it != active_grp_map->end() && it->second.n_out == n_out && it->second.n_in == n_in) {
                 const int g0 = it->second.gsize;
                 bool act_ready = (q8_act_grp_ != nullptr && q8_act_grp_epoch_ != 0 &&
                                   q8_act_grp_epoch_ == q8_act_epoch_ &&
@@ -1604,5 +1738,110 @@ bool DenseTc::mul_q8_0_pair(const void* w1, float scale1, int n_out1,
     };
     return prefill_q8::gemm_q8_0_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
+
+bool DenseTc::mul_f32_tf32(void* blas, const float* w, const float* x, float* y,
+                           int n_in, int n_out, int n, void* stream) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    if (!sm80_ || !enabled() || !blas || !w || !x || !y ||
+        !f32_small_tf32_eligible(n_in, n_out, n_out, n)) {
+        return false;
+    }
+    const cublasHandle_t handle = static_cast<cublasHandle_t>(blas);
+    cudaStream_t cur_stream = nullptr;
+    if (cublasGetStream(handle, &cur_stream) != CUBLAS_STATUS_SUCCESS) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cur_stream != cs(stream)) {
+        // Never call cublasSetStream() here: rebinding resets explicit cuBLAS workspaces
+        // attached under STRATA_POLY_TRIM_STACK=1. Callers bind `blas` to `stream` ahead of time.
+        return false;
+    }
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        n_out, n, n_in,
+        &one,
+        w, CUDA_R_32F, n_in,
+        x, CUDA_R_32F, n_in,
+        &zero,
+        y, CUDA_R_32F, n_out,
+        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) blas; (void) w; (void) x; (void) y;
+    (void) n_in; (void) n_out; (void) n; (void) stream;
+    return false;
+#endif
+}
+
+namespace qwen4_preload_detail {
+void preload_dense_tc_cubins() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(f32_to_bf16_vec4_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(f32_to_bf16_shgate_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(bf16_shgate_only_kernel<true>));
+#endif
+}
+
+bool preload_dense_tc_cublas(void* blas) noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    if (blas == nullptr) return false;
+    cublasHandle_t handle = static_cast<cublasHandle_t>(blas);
+    cublasPointerMode_t pm = CUBLAS_POINTER_MODE_HOST;
+    if (cublasGetPointerMode(handle, &pm) != CUBLAS_STATUS_SUCCESS || pm != CUBLAS_POINTER_MODE_HOST) {
+        return false;
+    }
+    cudaStream_t st = nullptr;
+    if (cublasGetStream(handle, &st) != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b <= (size_t(128) << 20)) {
+        return false;
+    }
+    constexpr int kM = 16, kN = 16, kK = 2048;
+    constexpr size_t kABytes = static_cast<size_t>(kM) * kK * sizeof(uint16_t);
+    constexpr size_t kBBytes = static_cast<size_t>(kN) * kK * sizeof(uint16_t);
+    constexpr size_t kCBytes = static_cast<size_t>(kM) * kN * sizeof(float);
+    constexpr size_t kTotalBytes = kABytes + kBBytes + kCBytes;
+    bool warmed = false;
+    void* scratch = nullptr;
+    if (cudaMalloc(&scratch, kTotalBytes) == cudaSuccess && scratch != nullptr) {
+        if (cudaMemsetAsync(scratch, 0, kTotalBytes, st) == cudaSuccess) {
+            const void* a = scratch;
+            const void* b = static_cast<const uint8_t*>(scratch) + kABytes;
+            void* c = static_cast<uint8_t*>(scratch) + kABytes + kBBytes;
+            const float alpha = 1.0f, beta = 0.0f;
+            const cublasStatus_t s1 = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, kM, kN, kK, &alpha, a, CUDA_R_16BF, kK, b, CUDA_R_16BF, kK, &beta,
+                c, CUDA_R_32F, kM, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            const cublasStatus_t s2 = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, 1, kN, kK, &alpha, a, CUDA_R_16BF, kK, b, CUDA_R_16BF, kK, &beta,
+                c, CUDA_R_32F, 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            warmed = (s1 == CUBLAS_STATUS_SUCCESS && s2 == CUBLAS_STATUS_SUCCESS &&
+                      cudaStreamSynchronize(st) == cudaSuccess);
+        }
+        (void) cudaFree(scratch);
+    }
+    return warmed;
+#else
+    (void) blas;
+    return false;
+#endif
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly

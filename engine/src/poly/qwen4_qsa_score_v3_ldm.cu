@@ -9,6 +9,7 @@
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 
 #include "cuda_hw_topo.hpp"
+#include "qwen4_qsa_score_f16acc_ada.hpp"
 
 #include <cuda_runtime.h>
 
@@ -521,7 +522,7 @@ void q4_qsa_score_v3_ldm_override(int mode) noexcept {
 
 QsaScoreBf16PoolScope::QsaScoreBf16PoolScope(const float* idx_pool, const float* pfx_pool, int pfx_blocks,
                                              int max_blocks, void* stream, bool enable) noexcept {
-    if (!enable || !v3_ldm_enabled()) return;
+    if (!enable || !v3_ldm_enabled() || q4_qsa_score_f16acc_ada_ready(stream)) return;
 
     const float* norm_pfx = nullptr;
     int norm_pfx_blocks = 0;
@@ -624,6 +625,14 @@ bool q4_qsa_score_v3_ldm_try(const float* idx_q, const float* idx_pool,
     release_bf16_pool_scratch(dev, st, /*launched=*/conv_ok);
     return ok;
 }
+
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_score_v3_ldm_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(f32_to_bf16_pool_kernel<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(block_scores_bf16_v3_ldm_kernel));
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
 

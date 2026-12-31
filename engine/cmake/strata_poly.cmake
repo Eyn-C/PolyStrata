@@ -941,8 +941,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                        ${_strata_gpu_include_directories})
     endif()
     add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj> src/poly/qwen4_gdn_prompt.cu
-                src/poly/qwen4_qsa_select.cu src/poly/qwen4_qsa_score_v3_ldm.cu
+                src/poly/qwen4_qsa_select.cu src/poly/qwen4_gr_inject_fuse.cu src/poly/qwen4_qsa_score_v3_ldm.cu
+                src/poly/qwen4_qsa_score_f16acc_ada.cu
                 src/poly/qwen4_qsa_topk_v2.cu src/poly/qsa_topk_split_cuda.cu
+                src/poly/qwen4_rope_bf16_fast.cu
                 src/poly/moe_iq3s_tc.cu src/poly/moe_kquant_tc.cu)
     if(TARGET strata_poly_gr_planes_mma_obj)
       target_sources(strata_poly_qwen4_opt PRIVATE $<TARGET_OBJECTS:strata_poly_gr_planes_mma_obj>)
@@ -1011,7 +1013,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
   set(STRATA_POLY_QWEN4_CU_SPLIT_SRCS
       src/poly/qwen4_head2.cu
-      src/poly/qwen4_kv_nvfp4.cu)
+      src/poly/qwen4_kv_nvfp4.cu
+      src/poly/qwen4_gr_up_overlap_ada.cu)
   # Shared CUDA/HIP kernel static library for strata-poly and its full-engine tests:
   # avoids recompiling the heavy .cu units per binary and lets cuobjdump scan their
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
@@ -1021,6 +1024,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/gpu_topk.cu src/poly/dense_tc.cu
                                          src/poly/dense_q8_requant.cu src/poly/inkling2.cu
                                          src/poly/dflash2_poly.cu src/poly/dflash2_poly_nvfp4.cu
+                                         src/poly/dflash2_poly_batch_tc.cu
                                          src/poly/kernels.cu $<TARGET_OBJECTS:strata_poly_muse_kernels_obj>
                                          src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu
                                          src/poly/nemochonk_kernels.cu)
@@ -1152,8 +1156,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/qwen4_cuda_solo_decode.cpp
       src/poly/qwen4_cuda_qsa_prefill.cpp
       src/poly/qwen4_cuda_bmtp_ro.cpp
+      src/poly/qwen4_win_outer_ws_tma.cpp
+      src/poly/qwen4_agg_bf16_r.cpp
       src/poly/qwen4_batch_tree16.cpp
       src/poly/cuda_hk_flat_prefill.cpp
+      src/poly/cuda_qwen4_preload.cpp
       src/poly/tree_leviathan.cpp
       src/poly/solo_tree16_leviathan.cpp
       src/poly/ple_dequant_simd.cpp)
@@ -1587,6 +1594,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                 ${_strata_gpu_runtime_target})
       add_test(NAME poly_qsa_pair_q8_f16pv_test COMMAND poly_qsa_pair_q8_f16pv_test)
       set_tests_properties(poly_qsa_pair_q8_f16pv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      add_executable(poly_gr_up_overlap_ada_test src/poly/gr_up_overlap_ada_test.cu)
+      target_include_directories(poly_gr_up_overlap_ada_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                     ${_strata_gpu_include_directories})
+      target_link_libraries(poly_gr_up_overlap_ada_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                                ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                                ${_strata_gpu_runtime_target})
+      add_test(NAME poly_gr_up_overlap_ada_test COMMAND poly_gr_up_overlap_ada_test)
+      set_tests_properties(poly_gr_up_overlap_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
     # Opt-in single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 (STRATA_POLY_QSA_TOPK_V2=1): parity, graph, --bench
     add_executable(poly_qsa_topk_v2_test src/poly/qsa_topk_v2_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS})
@@ -1632,6 +1648,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # Native strata-poly DFlash2 drafter (dflash2_poly.cu): synthetic causal/non-causal CPU reference parity across
   # BF16/Q8_0/Q4_0, tap-layer bounds validation, graph vs non-graph parity, plus optional real-weight parity & bench.
   add_executable(poly_dflash2_test src/poly/dflash2_poly_test.cu src/poly/dflash2_poly.cu src/poly/dflash2_poly_nvfp4.cu
+                                   src/poly/dflash2_poly_batch_tc.cu
                                    src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS} src/poly/wide_mmvq.cu)
   if(TARGET strata_poly_muse_nvfp4_dense_obj)
     target_sources(poly_dflash2_test PRIVATE $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>
@@ -2001,7 +2018,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   endif()
 
   # W1-C PREFILL_Q8
-  target_sources(strata_poly_kernels PRIVATE src/poly/prefill_q8_gemm.cu)
+  target_sources(strata_poly_kernels PRIVATE src/poly/prefill_q8_gemm.cu src/poly/prefill_q8_pipe_ada.cu)
   if(STRATA_ENABLE_CUDA AND (STRATA_BUILD_TESTS OR TARGET poly_dflash2_test))
     add_executable(prefill_q8_gemm_test src/poly/prefill_q8_gemm_test.cu)
     target_include_directories(prefill_q8_gemm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -2011,6 +2028,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME prefill_q8_gemm_test COMMAND prefill_q8_gemm_test)
     set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(poly_prefill_q8_pipe_ada_test src/poly/prefill_q8_pipe_ada_test.cu)
+    target_include_directories(poly_prefill_q8_pipe_ada_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                     ${_strata_gpu_include_directories})
+    target_link_libraries(poly_prefill_q8_pipe_ada_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                                ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_prefill_q8_pipe_ada_test COMMAND poly_prefill_q8_pipe_ada_test)
+    set_tests_properties(poly_prefill_q8_pipe_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     add_executable(poly_prefill_q8_fuse_test src/poly/prefill_q8_fuse_test.cu)
     target_include_directories(poly_prefill_q8_fuse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

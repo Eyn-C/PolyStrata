@@ -9,6 +9,7 @@
 #include "cuda_step_r64.hpp"
 #include "poly_env.hpp"
 #include "prefill_q8_gemm.hpp"
+#include "prefill_q8_pipe_ada.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -415,6 +416,7 @@ void mmvq(const void*, const void*, float*, int, int, int, void*, float) {
 bool mmvq_swiglu_q8_1(const void*, float, const void*, float, const void*, void*, int, int, int, float, void*) {
     return false;
 }
+void preload_cubins_impl() noexcept {}
 
 #else
 
@@ -2841,6 +2843,8 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     }
 #endif
 
+    if (prefill_q8_pipe_ada_try(seg, nseg, w_cols, act, rows, epi, stream)) return true;
+
     const int bt = use_128 ? 128 : 64;
     const int br = use_128 ? 128 : 64;
     CpArgs p{};
@@ -3877,6 +3881,7 @@ void warm_mmvq() noexcept {
         (void) ensure_q8p_swiglu_smem(dev, 16, true);
     }
     if (q8p_wide_tc_enabled()) warmup_wide_tc(dev);
+    if (prefill_q8_pipe_ada_enabled()) prefill_q8_pipe_ada_preload(dev);
 }
 
 void warmup_wide_tc(int dev) noexcept {
@@ -4077,6 +4082,16 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
     return true;
 }
 
+void preload_cubins_impl() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gemm_cpasync_kernel<128, 128, 0>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gemm_cpasync_kernel<64, 64, 0>));
+}
+
 #endif  // STRATA_PREFILL_Q8_CUDA
 
 }  // namespace strata::poly::prefill_q8
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_prefill_q8_gemm_cubins() noexcept { prefill_q8::preload_cubins_impl(); }
+}  // namespace strata::poly::qwen4_preload_detail

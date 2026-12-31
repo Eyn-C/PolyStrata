@@ -2159,55 +2159,161 @@ void test_qsa_bf16_consumers(std::mt19937& rng, cudaStream_t st) {
     constexpr float theta_scale = 0.70710678f;
     constexpr float eps = 1e-6f;
 
-    // 12a: q4_head_norm_rope_bf16 (K stride=dim and QG stride=2*dim) + q4_mul_sigmoid_bf16_gate
+    // 12a: q4_head_norm_rope_bf16 (fast dim=256 token-level warp-per-head + generic fallback) + q4_mul_sigmoid_bf16_gate
     {
-        const auto h_wn = make_randn(dim, rng, 0.9f);
-        float* d_wn = d_upload(h_wn);
-        for (int heads : {n_kv, n_head}) {
-            const int x_stride = (heads == n_head) ? (2 * dim) : dim;
-            for (int rows : {1, 17, 129, 256}) {
-                const size_t x_elems = static_cast<size_t>(rows) * heads * x_stride;
-                const size_t y_elems = static_cast<size_t>(rows) * heads * dim;
-                const auto h_x_raw = make_randn(x_elems, rng, 1.1f);
-                std::vector<uint16_t> h_x_bf16(x_elems);
-                std::vector<float> h_x_f32(x_elems);
+        // input_mode: 0 = randn, 1 = guaranteed non-zero (for eps == 0.0f), 2 = mixed/all -0.0f/+0.0f/signed values
+        auto run_rope_case = [&](int c_dim, int heads, int c_n_rot, int x_stride, int rows,
+                                 bool with_w, bool with_freq, bool with_axes, bool with_at, int sections,
+                                 int64_t pos, bool also_test_gate, float c_eps = 1e-6f, int input_mode = 0) {
+            const size_t x_elems = static_cast<size_t>(rows) * static_cast<size_t>(heads) * static_cast<size_t>(x_stride);
+            const size_t y_elems = static_cast<size_t>(rows) * static_cast<size_t>(heads) * static_cast<size_t>(c_dim);
+            std::vector<uint16_t> h_x_bf16(x_elems);
+            std::vector<float> h_x_f32(x_elems);
+            if (input_mode == 2) {
                 for (size_t i = 0; i < x_elems; ++i) {
-                    h_x_bf16[i] = f32_to_bf16_rne(h_x_raw[i]);
+                    uint16_t b = 0x8000u;  // -0.0f in BF16
+                    if (i >= x_elems / 2u) {
+                        switch (i % 6u) {
+                            case 0: b = 0x8000u; break;                    // -0.0f
+                            case 1: b = 0x0000u; break;                    // +0.0f
+                            case 2: b = f32_to_bf16_rne(1.25f); break;
+                            case 3: b = f32_to_bf16_rne(-1.25f); break;
+                            case 4: b = 0x8000u; break;                    // -0.0f
+                            default: b = f32_to_bf16_rne(-0.5f); break;
+                        }
+                    }
+                    h_x_bf16[i] = b;
+                    h_x_f32[i] = bf16_to_f32_bits(b);
+                }
+            } else {
+                const auto h_x_raw = make_randn(x_elems, rng, 1.1f);
+                for (size_t i = 0; i < x_elems; ++i) {
+                    float val = h_x_raw[i];
+                    if (input_mode == 1 && std::fabs(val) < 0.25f) val = (val < 0.0f) ? -0.5f : 0.5f;
+                    h_x_bf16[i] = f32_to_bf16_rne(val);
                     h_x_f32[i] = bf16_to_f32_bits(h_x_bf16[i]);
                 }
-                uint16_t* d_x_bf16 = d_upload(h_x_bf16);
-                float* d_x_f32 = d_upload(h_x_f32);
-                float* d_y_ref = d_alloc<float>(y_elems);
-                float* d_y_got = d_alloc<float>(y_elems);
+            }
+            uint16_t* d_x_bf16 = d_upload(h_x_bf16);
+            float* d_x_f32 = d_upload(h_x_f32);
+            float* d_y_ref = d_alloc<float>(y_elems);
+            float* d_y_got = d_alloc<float>(y_elems);
 
-                const int64_t pos = (rows == 129) ? 4096 : 17;
-                head_norm_rope(d_x_f32, x_stride, d_wn, d_y_ref, dim, heads, n_rot, theta_scale, pos, rows, eps, st);
-                q4_head_norm_rope_bf16(d_x_bf16, x_stride, d_wn, d_y_got, dim, heads, n_rot, theta_scale, pos, rows, eps, st);
-                ck(cudaStreamSynchronize(st), "sync head_norm_rope_bf16");
-                char tag[128];
-                std::snprintf(tag, sizeof(tag), "head_norm_rope_bf16 heads=%d str=%d rows=%d", heads, x_stride, rows);
-                verify_f32_bit_exact(d_download(d_y_got, y_elems), d_download(d_y_ref, y_elems), tag);
-
-                if (heads == n_head) {
-                    const auto h_att = make_randn(y_elems, rng, 0.8f);
-                    float* d_a_ref = d_upload(h_att);
-                    float* d_a_got = d_upload(h_att);
-                    mul_sigmoid(d_a_ref, d_x_f32 + dim, dim, rows * heads, 2 * dim, false, st);
-                    q4_mul_sigmoid_bf16_gate(d_a_got, d_x_bf16 + dim, dim, rows * heads, 2 * dim, st);
-                    ck(cudaStreamSynchronize(st), "sync mul_sigmoid_bf16_gate");
-                    std::snprintf(tag, sizeof(tag), "mul_sigmoid_bf16_gate rows=%d", rows);
-                    verify_f32_bit_exact(d_download(d_a_got, y_elems), d_download(d_a_ref, y_elems), tag);
-                    cudaFree(d_a_ref);
-                    cudaFree(d_a_got);
+            float* d_w = nullptr;
+            if (with_w) {
+                d_w = d_upload(make_randn(static_cast<size_t>(c_dim), rng, 0.9f));
+            }
+            float* d_freq = nullptr;
+            const int abs_rot = std::abs(c_n_rot);
+            if (with_freq && abs_rot > 0) {
+                std::vector<float> h_freq(static_cast<size_t>((abs_rot + 1) / 2));
+                for (size_t j = 0; j < h_freq.size(); ++j) {
+                    h_freq[j] = 0.5f + 0.03f * static_cast<float>(j) + 0.05f * std::fabs(randn(rng, 1.0f));
                 }
+                d_freq = d_upload(h_freq);
+            }
+            int32_t* d_axes = nullptr;
+            if (with_axes) {
+                std::vector<int32_t> h_axes(static_cast<size_t>(rows) * 3u);
+                for (int r = 0; r < rows; ++r) {
+                    h_axes[static_cast<size_t>(r) * 3u + 0u] = static_cast<int32_t>(pos + r);
+                    h_axes[static_cast<size_t>(r) * 3u + 1u] = static_cast<int32_t>(pos + (r * 3) / 2 + 5);
+                    h_axes[static_cast<size_t>(r) * 3u + 2u] = static_cast<int32_t>(pos + (r % 11) + 19);
+                }
+                d_axes = d_upload(h_axes);
+            }
+            long long* d_at = nullptr;
+            if (with_at) {
+                const std::vector<long long> h_at{pos + 12345LL};
+                d_at = d_upload(h_at);
+            }
 
-                cudaFree(d_x_bf16);
-                cudaFree(d_x_f32);
-                cudaFree(d_y_ref);
-                cudaFree(d_y_got);
+            head_norm_rope(d_x_f32, x_stride, d_w, d_y_ref, c_dim, heads, c_n_rot, theta_scale, pos, rows, c_eps, st,
+                           d_freq, d_axes, sections, d_at);
+            q4_head_norm_rope_bf16(d_x_bf16, x_stride, d_w, d_y_got, c_dim, heads, c_n_rot, theta_scale, pos, rows,
+                                   c_eps, st, d_freq, d_axes, sections, d_at);
+            ck(cudaStreamSynchronize(st), "sync head_norm_rope_bf16");
+            char tag[224];
+            std::snprintf(tag, sizeof(tag),
+                          "head_norm_rope_bf16 d=%d h=%d rot=%d str=%d rows=%d w=%d f=%d ax=%d at=%d eps=%.1e pos=%lld m=%d",
+                          c_dim, heads, c_n_rot, x_stride, rows, with_w ? 1 : 0, with_freq ? 1 : 0,
+                          with_axes ? 1 : 0, with_at ? 1 : 0, static_cast<double>(c_eps),
+                          static_cast<long long>(pos), input_mode);
+            verify_f32_bit_exact(d_download(d_y_got, y_elems), d_download(d_y_ref, y_elems), tag);
+
+            if (also_test_gate) {
+                const auto h_att = make_randn(y_elems, rng, 0.8f);
+                float* d_a_ref = d_upload(h_att);
+                float* d_a_got = d_upload(h_att);
+                mul_sigmoid(d_a_ref, d_x_f32 + c_dim, c_dim, rows * heads, 2 * c_dim, false, st);
+                q4_mul_sigmoid_bf16_gate(d_a_got, d_x_bf16 + c_dim, c_dim, rows * heads, 2 * c_dim, st);
+                ck(cudaStreamSynchronize(st), "sync mul_sigmoid_bf16_gate");
+                std::snprintf(tag, sizeof(tag), "mul_sigmoid_bf16_gate rows=%d", rows);
+                verify_f32_bit_exact(d_download(d_a_got, y_elems), d_download(d_a_ref, y_elems), tag);
+                cudaFree(d_a_ref);
+                cudaFree(d_a_got);
+            }
+
+            if (d_w) cudaFree(d_w);
+            if (d_freq) cudaFree(d_freq);
+            if (d_axes) cudaFree(d_axes);
+            if (d_at) cudaFree(d_at);
+            cudaFree(d_x_bf16);
+            cudaFree(d_x_f32);
+            cudaFree(d_y_ref);
+            cudaFree(d_y_got);
+        };
+
+        // Qwen4 production shape: dim=256, n_head=16 / n_kv=2, n_rot=64, rows in {1, 17, 129, 2048},
+        // x_stride in {dim, 2*dim}, w != nullptr & w == nullptr.
+        for (int heads : {n_kv, n_head}) {
+            for (int x_stride : {dim, 2 * dim}) {
+                for (int rows : {1, 17, 129, 2048}) {
+                    const int64_t pos = (rows == 129) ? 4096 : (rows == 2048 ? 65536 : 17);
+                    const bool gate = (heads == n_head && x_stride == 2 * dim && rows <= 129);
+                    run_rope_case(dim, heads, n_rot, x_stride, rows, /*with_w=*/true, false, false, false, 1, pos,
+                                  gate);
+                    if (rows == 17 || rows == 129) {
+                        run_rope_case(dim, heads, n_rot, x_stride, rows, /*with_w=*/false, false, false, false, 1,
+                                      pos, false);
+                    }
+                }
             }
         }
-        cudaFree(d_wn);
+        // Optional modes on dim=256 fast path: M-RoPE axes, freq scaling, device `at`, combined, non-64 n_rot,
+        // heads=1 (warps=1 8-iter s_w load), uneven heads>8 (9, 13), large pos > 2^24, eps < 0 / == 0, -0.0f @ pos=0.
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 129, true, false, true, false, 16, 4096, false);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, false, false, true, false, 8, 99, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 129, true, true, false, false, 1, 2048, false);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, true, false, false, true, 1, 7, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 64, false, true, true, true, 16, 512, false);
+        run_rope_case(dim, n_head, 128, 2 * dim, 17, true, true, false, false, 1, 1024, false);
+        run_rope_case(dim, 3, 48, dim, 17, true, false, true, true, 12, 33, false);
+        run_rope_case(dim, 1, n_rot, dim, 17, true, false, false, false, 1, 77, false);
+        run_rope_case(dim, 1, 256, dim, 17, false, false, false, false, 1, 77, false);
+        run_rope_case(dim, 9, n_rot, 2 * dim, 17, true, false, false, false, 1, 321, false);
+        run_rope_case(dim, 13, n_rot, dim, 17, true, true, false, false, 1, 654, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 20000000LL, false);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, true, false, false, true, 1, 20000000LL, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(dim, n_kv, 128, dim, 17, false, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 17, false, 0.0f, 1);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, false, false, false, false, 1, 17, false, 0.0f, 1);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 0, false, eps, 2);
+        run_rope_case(dim, n_kv, 48, dim, 17, false, false, false, false, 1, 0, false, -1.0f, 2);
+        // dim=256 generic fallback triggers: n_rot == 0, odd n_rot (63, 65), and n_rot < 0 (-64 LLAMA_ROPE_TYPE_NORM).
+        run_rope_case(dim, n_head, 0, 2 * dim, 17, true, false, false, false, 1, 17, false);
+        run_rope_case(dim, n_kv, 0, dim, 17, false, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(dim, n_head, 63, 2 * dim, 17, true, false, false, false, 1, 4096, false);
+        run_rope_case(dim, n_kv, 65, dim, 17, false, true, false, false, 1, 99, false);
+        run_rope_case(dim, n_head, -64, 2 * dim, 17, true, true, true, true, 16, 4096, false);
+        run_rope_case(dim, n_kv, -64, dim, 17, false, false, false, false, 1, 0, false, -1.0f, 2);
+        // Non-256 generic fallback: dim=128 (positive, negative LLAMA_ROPE_TYPE_NORM, eps<0, eps==0).
+        run_rope_case(128, n_head, n_rot, 2 * 128, 129, true, false, false, false, 1, 4096, false);
+        run_rope_case(128, n_kv, n_rot, 128, 17, false, true, true, true, 16, 123, false);
+        run_rope_case(128, n_head, -64, 2 * 128, 17, true, false, false, false, 1, 512, false);
+        run_rope_case(128, n_kv, -64, 128, 17, false, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(128, n_kv, n_rot, 128, 17, true, false, false, false, 1, 17, false, 0.0f, 1);
 
         // Regression test: rows > 65535 (CUDA grid.y hardware limit) must succeed with 0-ULP parity.
         {
@@ -2408,6 +2514,594 @@ void test_qsa_bf16_consumers(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] test_qsa_bf16_consumers (0-ULP head_norm_rope_bf16, mul_sigmoid_bf16_gate, qsa_v3 qg_bf16 q8+nvfp4)\n");
 }
 
+// ============================================================================
+// Test 13: Universal SM80+ Fused GR Residual + RMSNorm + Q8_Planes + Inline 4-Row Q8_0 Inject
+//   - q4_gr_norm_rs_q8_planes_inject (FP32 r with/without block_out)
+//   - q4_gr_norm_rs_q8_planes_bf16_inject (all 4 modes: r_f32_init, BF16 bo, FP32 bo, live r_bf16)
+//   - Parity vs q4_gr_norm_rs_q8_planes[_bf16] + prefill_q8::gemm_q8_0 + CPU FP64 Q8_0 x q8_act
+//   - rows in {1, 33, 128, 1024}, w_inject_scale in {1.0f, 0.75f}, zero rows, large/small dynamic range
+//   - Invalid / misaligned / wrong n_embd or hc fail-closed checks
+// ============================================================================
+std::vector<float> cpu_q8_0_act_dot_ref(const std::vector<uint8_t>& q8_act, const std::vector<BlockQ8_0>& w_q8,
+                                        float w_scale, int rows, int cols, int n_out) {
+    const size_t code_bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const size_t sc_off = (code_bytes + 15u) & ~size_t(15u);
+    const int nb = cols >> 5;
+    const int64_t sc_ld = prefill_q8::act_scale_ld(rows);
+    const int8_t* codes = reinterpret_cast<const int8_t*>(q8_act.data());
+    const float* scales = reinterpret_cast<const float*>(q8_act.data() + sc_off);
+    std::vector<float> out(static_cast<size_t>(rows) * static_cast<size_t>(n_out), 0.0f);
+    for (int t = 0; t < rows; ++t) {
+        const int8_t* a_row = codes + static_cast<size_t>(t) * static_cast<size_t>(cols);
+        for (int j = 0; j < n_out; ++j) {
+            double acc = 0.0;
+            for (int kb = 0; kb < nb; ++kb) {
+                const BlockQ8_0& blk = w_q8[static_cast<size_t>(j) * static_cast<size_t>(nb) + static_cast<size_t>(kb)];
+                __half wh{};
+                std::memcpy(&wh, &blk.d, 2);
+                const double wd = static_cast<double>(__half2float(wh));
+                const double ad = static_cast<double>(scales[static_cast<size_t>(kb) * static_cast<size_t>(sc_ld) +
+                                                             static_cast<size_t>(t)]);
+                int32_t dp = 0;
+                const int8_t* ab = a_row + static_cast<size_t>(kb) * 32u;
+                for (int m = 0; m < 32; ++m) dp += static_cast<int32_t>(ab[m]) * static_cast<int32_t>(blk.qs[m]);
+                acc += static_cast<double>(dp) * ad * wd;
+            }
+            out[static_cast<size_t>(t) * static_cast<size_t>(n_out) + static_cast<size_t>(j)] =
+                static_cast<float>(acc * static_cast<double>(w_scale));
+        }
+    }
+    return out;
+}
+
+void verify_inj_parity(const std::vector<float>& got, const std::vector<float>& ref,
+                       double max_abs_lim, double rel_l2_lim,
+                       double& worst_abs, double& worst_rel, const char* tag) {
+    if (got.size() != ref.size()) fail("verify_inj_parity: size mismatch");
+    double max_abs = 0.0;
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            std::fprintf(stderr, "FAIL %s: non-finite at idx %zu: got=%g ref=%g\n", tag, i, got[i], ref[i]);
+            std::exit(1);
+        }
+        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        max_abs = std::max(max_abs, std::fabs(d));
+        err_sq += d * d;
+        ref_sq += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    const double rel_l2 = (ref_sq > 0.0) ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+    worst_abs = std::max(worst_abs, max_abs);
+    worst_rel = std::max(worst_rel, rel_l2);
+    if (max_abs > max_abs_lim || rel_l2 > rel_l2_lim) {
+        std::fprintf(stderr, "FAIL %s: out_inj parity exceeded max_abs=%.3e (lim %.1e) rel_l2=%.3e (lim %.1e)\n",
+                     tag, max_abs, max_abs_lim, rel_l2, rel_l2_lim);
+        std::exit(1);
+    }
+}
+
+void test_gr_norm_inject_fuse(std::mt19937& rng, cudaStream_t st) {
+    constexpr int n_embd = 2048;
+    constexpr int hc = 4;
+    constexpr int hc_dim = n_embd * hc;
+    constexpr float eps = 1e-6f;
+
+    const auto h_wnorm = make_randn(static_cast<size_t>(hc_dim), rng, 0.9f);
+    const auto h_winj_f = make_randn(static_cast<size_t>(hc) * static_cast<size_t>(hc_dim), rng, 0.25f);
+    std::vector<BlockQ8_0> h_winj_q8;
+    make_q8_0(h_winj_f, hc, hc_dim, h_winj_q8);
+
+    float* d_wnorm = d_upload(h_wnorm);
+    BlockQ8_0* d_winj = d_upload(h_winj_q8);
+
+    double worst_abs_gpu = 0.0, worst_rel_gpu = 0.0;
+    double worst_abs_cpu = 0.0, worst_rel_cpu = 0.0;
+
+    for (int rows : {1, 33, 128, 1024}) {
+        const size_t r_elems = static_cast<size_t>(rows) * hc_dim;
+        const size_t bo_elems = static_cast<size_t>(rows) * n_embd;
+        const size_t rs_elems = static_cast<size_t>(rows) * hc;
+        const size_t act_b = prefill_q8::act_bytes(rows, hc_dim);
+
+        auto h_r_f32 = make_randn(r_elems, rng, 0.9f);
+        auto h_bo_f32 = make_randn(bo_elems, rng, 0.7f);
+        const auto h_pinj = make_randn(rs_elems, rng, 1.1f);
+
+        // Edge rows for rows >= 33: all-zero row, huge dynamic range row, tiny dynamic range row, zero 32-elem block.
+        const bool has_edge_rows = (rows >= 33);
+        if (has_edge_rows) {
+            std::fill_n(&h_r_f32[0], hc_dim, 0.0f);
+            std::fill_n(&h_bo_f32[0], n_embd, 0.0f);
+            for (int i = 0; i < hc_dim; ++i) h_r_f32[static_cast<size_t>(1) * hc_dim + i] *= 1.0e4f;
+            for (int i = 0; i < n_embd; ++i) h_bo_f32[static_cast<size_t>(1) * n_embd + i] *= 1.0e4f;
+            for (int i = 0; i < hc_dim; ++i) h_r_f32[static_cast<size_t>(2) * hc_dim + i] *= 1.0e-4f;
+            for (int i = 0; i < n_embd; ++i) h_bo_f32[static_cast<size_t>(2) * n_embd + i] *= 1.0e-4f;
+            for (int c = 0; c < hc; ++c) {
+                std::fill_n(&h_r_f32[static_cast<size_t>(3) * hc_dim + static_cast<size_t>(c) * n_embd + 96u], 32u,
+                            0.0f);
+            }
+            std::fill_n(&h_bo_f32[static_cast<size_t>(3) * n_embd + 96u], 32u, 0.0f);
+        }
+
+        std::vector<uint16_t> h_r_bf16(r_elems);
+        for (size_t i = 0; i < r_elems; ++i) h_r_bf16[i] = f32_to_bf16_rne(h_r_f32[i]);
+        std::vector<uint16_t> h_bo_bf16(bo_elems);
+        for (size_t i = 0; i < bo_elems; ++i) h_bo_bf16[i] = f32_to_bf16_rne(h_bo_f32[i]);
+
+        float* d_r_init = d_upload(h_r_f32);
+        float* d_r_ref = d_alloc<float>(r_elems);
+        float* d_r_got = d_alloc<float>(r_elems);
+        uint16_t* d_r_bf16_ref = d_alloc<uint16_t>(r_elems);
+        uint16_t* d_r_bf16_got = d_alloc<uint16_t>(r_elems);
+        float* d_bo_f32 = d_upload(h_bo_f32);
+        uint16_t* d_bo_bf16 = d_upload(h_bo_bf16);
+        float* d_pinj = d_upload(h_pinj);
+        float* d_rs_ref = d_alloc<float>(rs_elems);
+        float* d_rs_got = d_alloc<float>(rs_elems);
+        float* d_inj_ref = d_alloc<float>(rs_elems);
+        float* d_inj_got = d_alloc<float>(rs_elems);
+        uint8_t* d_act_ref = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_got = d_alloc<uint8_t>(act_b);
+
+        for (float w_scale : {1.0f, 0.75f}) {
+            // 13a: FP32 residual (WRITE_PREV = false, true)
+            for (bool write_prev : {false, true}) {
+                ck(cudaMemcpyAsync(d_r_ref, d_r_init, r_elems * sizeof(float), cudaMemcpyDeviceToDevice, st), "cp r ref");
+                ck(cudaMemcpyAsync(d_r_got, d_r_init, r_elems * sizeof(float), cudaMemcpyDeviceToDevice, st), "cp r got");
+                ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison act_ref");
+                ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison act_got");
+                ck(cudaMemsetAsync(d_inj_ref, 0xCC, rs_elems * sizeof(float), st), "poison inj_ref");
+                ck(cudaMemsetAsync(d_inj_got, 0xDD, rs_elems * sizeof(float), st), "poison inj_got");
+
+                q4_gr_norm_rs_q8_planes(d_r_ref, write_prev ? d_bo_f32 : nullptr, write_prev ? d_pinj : nullptr,
+                                        d_wnorm, d_rs_ref, nullptr, d_act_ref, n_embd, hc, rows, eps, st);
+                if (!prefill_q8::gemm_q8_0(d_winj, hc, hc_dim, d_act_ref, rows, d_inj_ref, hc,
+                                           prefill_q8::Epilogue::Store, st, w_scale)) {
+                    fail("test_gr_norm_inject_fuse: gemm_q8_0 ref failed");
+                }
+                if (!q4_gr_norm_rs_q8_planes_inject(d_r_got, write_prev ? d_bo_f32 : nullptr,
+                                                   write_prev ? d_pinj : nullptr, d_wnorm, d_winj, w_scale,
+                                                   d_rs_got, d_inj_got, d_act_got, n_embd, hc, rows, eps, st)) {
+                    fail("q4_gr_norm_rs_q8_planes_inject returned false");
+                }
+                ck(cudaStreamSynchronize(st), "sync f32 inject");
+
+                char tag[128];
+                std::snprintf(tag, sizeof(tag), "gr_inj_f32 wp=%d rows=%d sc=%.2f",
+                              write_prev ? 1 : 0, rows, w_scale);
+                verify_f32_bit_exact(d_download(d_r_got, r_elems), d_download(d_r_ref, r_elems), tag);
+                verify_f32_bit_exact(d_download(d_rs_got, rs_elems), d_download(d_rs_ref, rs_elems), tag);
+                const auto h_act_got = d_download(d_act_got, act_b);
+                const auto h_act_ref = d_download(d_act_ref, act_b);
+                verify_q8_act_bit_exact(h_act_got, h_act_ref, rows, hc_dim, tag);
+                const auto h_inj_got = d_download(d_inj_got, rs_elems);
+                const auto h_inj_gpu = d_download(d_inj_ref, rs_elems);
+                const auto h_inj_cpu = cpu_q8_0_act_dot_ref(h_act_got, h_winj_q8, w_scale, rows, hc_dim, hc);
+                verify_inj_parity(h_inj_got, h_inj_gpu, 1e-4, 1e-5, worst_abs_gpu, worst_rel_gpu, tag);
+                verify_inj_parity(h_inj_got, h_inj_cpu, 1e-4, 1e-5, worst_abs_cpu, worst_rel_cpu, tag);
+                if (has_edge_rows) {
+                    for (int c = 0; c < hc; ++c) {
+                        if (h_inj_got[c] != 0.0f) {
+                            std::fprintf(stderr, "FAIL %s: zero row 0 out_inj[%d]=%g != 0\n", tag, c, h_inj_got[c]);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+
+            // 13b: BF16 residual (all 4 modes: 0=r_f32_init, 1=BF16 bo, 2=FP32 bo, 3=live r_bf16)
+            for (int mode = 0; mode < 4; ++mode) {
+                ck(cudaMemcpyAsync(d_r_bf16_ref, h_r_bf16.data(), r_elems * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, st), "H2D bf16 ref");
+                ck(cudaMemcpyAsync(d_r_bf16_got, h_r_bf16.data(), r_elems * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, st), "H2D bf16 got");
+                ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison bf16 act_ref");
+                ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison bf16 act_got");
+                ck(cudaMemsetAsync(d_inj_ref, 0xCC, rs_elems * sizeof(float), st), "poison bf16 inj_ref");
+                ck(cudaMemsetAsync(d_inj_got, 0xDD, rs_elems * sizeof(float), st), "poison bf16 inj_got");
+
+                const float* r_init_p = (mode == 0) ? d_r_init : nullptr;
+                const void* bo_p = (mode == 1) ? static_cast<const void*>(d_bo_bf16)
+                                 : (mode == 2) ? static_cast<const void*>(d_bo_f32)
+                                               : nullptr;
+                const bool bo_bf16 = (mode == 1);
+                const float* pinj_p = (mode == 1 || mode == 2) ? d_pinj : nullptr;
+
+                q4_gr_norm_rs_q8_planes_bf16(d_r_bf16_ref, r_init_p, bo_p, bo_bf16, pinj_p, d_wnorm,
+                                             d_rs_ref, d_act_ref, n_embd, hc, rows, eps, st);
+                if (!prefill_q8::gemm_q8_0(d_winj, hc, hc_dim, d_act_ref, rows, d_inj_ref, hc,
+                                           prefill_q8::Epilogue::Store, st, w_scale)) {
+                    fail("test_gr_norm_inject_fuse: gemm_q8_0 bf16 ref failed");
+                }
+                if (!q4_gr_norm_rs_q8_planes_bf16_inject(d_r_bf16_got, r_init_p, bo_p, bo_bf16, pinj_p,
+                                                        d_wnorm, d_winj, w_scale, d_rs_got, d_inj_got, d_act_got,
+                                                        n_embd, hc, rows, eps, st)) {
+                    fail("q4_gr_norm_rs_q8_planes_bf16_inject returned false");
+                }
+                ck(cudaStreamSynchronize(st), "sync bf16 inject");
+
+                char tag[128];
+                std::snprintf(tag, sizeof(tag), "gr_inj_bf16 mode=%d rows=%d sc=%.2f", mode, rows, w_scale);
+                verify_u16_bit_exact(d_download(d_r_bf16_got, r_elems), d_download(d_r_bf16_ref, r_elems), tag);
+                verify_f32_bit_exact(d_download(d_rs_got, rs_elems), d_download(d_rs_ref, rs_elems), tag);
+                const auto h_act_got = d_download(d_act_got, act_b);
+                const auto h_act_ref = d_download(d_act_ref, act_b);
+                verify_q8_act_bit_exact(h_act_got, h_act_ref, rows, hc_dim, tag);
+                const auto h_inj_got = d_download(d_inj_got, rs_elems);
+                const auto h_inj_gpu = d_download(d_inj_ref, rs_elems);
+                const auto h_inj_cpu = cpu_q8_0_act_dot_ref(h_act_got, h_winj_q8, w_scale, rows, hc_dim, hc);
+                verify_inj_parity(h_inj_got, h_inj_gpu, 1e-4, 1e-5, worst_abs_gpu, worst_rel_gpu, tag);
+                verify_inj_parity(h_inj_got, h_inj_cpu, 1e-4, 1e-5, worst_abs_cpu, worst_rel_cpu, tag);
+                if (has_edge_rows) {
+                    for (int c = 0; c < hc; ++c) {
+                        if (h_inj_got[c] != 0.0f) {
+                            std::fprintf(stderr, "FAIL %s: zero row 0 out_inj[%d]=%g != 0\n", tag, c, h_inj_got[c]);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        cudaFree(d_r_init);
+        cudaFree(d_r_ref);
+        cudaFree(d_r_got);
+        cudaFree(d_r_bf16_ref);
+        cudaFree(d_r_bf16_got);
+        cudaFree(d_bo_f32);
+        cudaFree(d_bo_bf16);
+        cudaFree(d_pinj);
+        cudaFree(d_rs_ref);
+        cudaFree(d_rs_got);
+        cudaFree(d_inj_ref);
+        cudaFree(d_inj_got);
+        cudaFree(d_act_ref);
+        cudaFree(d_act_got);
+    }
+
+    // 13c: Fail-closed invalid / misaligned / wrong geometry checks (must return false without launching)
+    {
+        constexpr int rows = 32;
+        const size_t act_b = prefill_q8::act_bytes(rows, hc_dim) + 32u;
+        float* d_r = d_alloc<float>(static_cast<size_t>(rows) * hc_dim + 16u);
+        uint16_t* d_r16 = d_alloc<uint16_t>(static_cast<size_t>(rows) * hc_dim + 16u);
+        float* d_bo = d_alloc<float>(static_cast<size_t>(rows) * n_embd + 16u);
+        float* d_pinj = d_alloc<float>(static_cast<size_t>(rows) * hc + 16u);
+        float* d_rs = d_alloc<float>(static_cast<size_t>(rows) * hc + 16u);
+        float* d_inj = d_alloc<float>(static_cast<size_t>(rows) * hc + 16u);
+        uint8_t* d_act = d_alloc<uint8_t>(act_b);
+
+        auto expect_false = [](bool v, const char* msg) {
+            if (v) {
+                std::fprintf(stderr, "FAIL fail-closed: %s returned true\n", msg);
+                std::exit(1);
+            }
+        };
+
+        // Bad geometry
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    1024, 4, rows, eps, st), "f32 n_embd=1024");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 2, rows, eps, st), "f32 hc=2");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, 0, eps, st), "f32 rows=0");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 4096, 4, rows, eps, st), "bf16 n_embd=4096");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 8, rows, eps, st), "bf16 hc=8");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, -4, eps, st), "bf16 rows=-4");
+
+        // Null pointers & mutual exclusion
+        expect_false(q4_gr_norm_rs_q8_planes_inject(nullptr, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null r");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 bo without prev_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, nullptr, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null w_norm");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, nullptr, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null w_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, nullptr, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null rs");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, nullptr, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null out_inj");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, nullptr,
+                                                    2048, 4, rows, eps, st), "f32 null q8_act");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(nullptr, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st), "bf16 null r_bf16");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, d_r, d_bo, false, d_pinj, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 r_f32_init and block_out mutually exclusive");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 bo without prev_inject");
+
+        // Misaligned pointers
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r + 1, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 misaligned r");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo + 1, d_pinj, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 misaligned block_out");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm + 1, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 misaligned w_norm");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act + 4,
+                                                    2048, 4, rows, eps, st), "f32 misaligned q8_act");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm,
+                                                    reinterpret_cast<const uint8_t*>(d_winj) + 1, 1.0f, d_rs, d_inj,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 odd-byte w_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16 + 1, nullptr, nullptr, false, nullptr, d_wnorm, d_winj,
+                                                         1.0f, d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 misaligned r_bf16");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, d_r + 1, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 misaligned r_f32_init");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo + 1, false, d_pinj, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 misaligned block_out");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm,
+                                                         reinterpret_cast<const uint8_t*>(d_winj) + 1, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 odd-byte w_inject");
+
+        // Non-4B-aligned rs, out_inj, prev_inject (+2 B)
+        float* const d_rs_off2 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_rs) + 2);
+        float* const d_inj_off2 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_inj) + 2);
+        const float* const d_pinj_off2 = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(d_pinj) + 2);
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs_off2, d_inj,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 +2B rs");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj_off2,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 +2B out_inj");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj_off2, d_wnorm, d_winj, 1.0f, d_rs, d_inj,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 +2B prev_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj,
+                                                         1.0f, d_rs_off2, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 +2B rs");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj,
+                                                         1.0f, d_rs, d_inj_off2, d_act, 2048, 4, rows, eps, st),
+                     "bf16 +2B out_inj");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj_off2, d_wnorm, d_winj,
+                                                         1.0f, d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 +2B prev_inject");
+
+        ck(cudaGetLastError(), "fail-closed clean CUDA state");
+
+        // Valid +2 B-aligned w_inject_q8_0 base pointer must match 16B-aligned base pointer bit-identically.
+        {
+            const size_t r_elems = static_cast<size_t>(rows) * hc_dim;
+            const size_t bo_elems = static_cast<size_t>(rows) * n_embd;
+            const size_t rs_elems = static_cast<size_t>(rows) * hc;
+            const auto h_r_src = make_randn(r_elems, rng, 0.8f);
+            std::vector<uint16_t> h_r16_src(r_elems);
+            for (size_t i = 0; i < r_elems; ++i) h_r16_src[i] = f32_to_bf16_rne(h_r_src[i]);
+            const auto h_bo_src = make_randn(bo_elems, rng, 0.6f);
+            const auto h_pinj_src = make_randn(rs_elems, rng, 0.9f);
+
+            const size_t winj_bytes = h_winj_q8.size() * sizeof(BlockQ8_0);
+            uint8_t* d_winj_buf = d_alloc<uint8_t>(winj_bytes + 16u);
+            ck(cudaMemcpyAsync(d_winj_buf + 2, h_winj_q8.data(), winj_bytes, cudaMemcpyHostToDevice, st), "H2D winj+2");
+            ck(cudaMemcpyAsync(d_bo, h_bo_src.data(), bo_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D bo");
+            ck(cudaMemcpyAsync(d_pinj, h_pinj_src.data(), rs_elems * sizeof(float), cudaMemcpyHostToDevice, st),
+               "H2D pinj");
+
+            float* d_inj_a16 = d_alloc<float>(rs_elems);
+            float* d_inj_a2 = d_alloc<float>(rs_elems);
+            // FP32 path
+            ck(cudaMemcpyAsync(d_r, h_r_src.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D r a16");
+            if (!q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj, d_wnorm, d_winj, 0.75f, d_rs, d_inj_a16, d_act,
+                                                2048, 4, rows, eps, st)) {
+                fail("f32 16B-aligned w_inject reference failed");
+            }
+            ck(cudaMemcpyAsync(d_r, h_r_src.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D r a2");
+            if (!q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj, d_wnorm, d_winj_buf + 2, 0.75f, d_rs, d_inj_a2, d_act,
+                                                2048, 4, rows, eps, st)) {
+                fail("f32 +2B-aligned w_inject returned false");
+            }
+            ck(cudaStreamSynchronize(st), "sync f32 +2B w_inject");
+            verify_f32_bit_exact(d_download(d_inj_a2, rs_elems), d_download(d_inj_a16, rs_elems), "f32 +2B w_inject");
+
+            // BF16 path
+            ck(cudaMemcpyAsync(d_r16, h_r16_src.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "H2D r16 a16");
+            if (!q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj, d_wnorm, d_winj, 0.75f,
+                                                     d_rs, d_inj_a16, d_act, 2048, 4, rows, eps, st)) {
+                fail("bf16 16B-aligned w_inject reference failed");
+            }
+            ck(cudaMemcpyAsync(d_r16, h_r16_src.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "H2D r16 a2");
+            if (!q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj, d_wnorm, d_winj_buf + 2,
+                                                     0.75f, d_rs, d_inj_a2, d_act, 2048, 4, rows, eps, st)) {
+                fail("bf16 +2B-aligned w_inject returned false");
+            }
+            ck(cudaStreamSynchronize(st), "sync bf16 +2B w_inject");
+            verify_f32_bit_exact(d_download(d_inj_a2, rs_elems), d_download(d_inj_a16, rs_elems), "bf16 +2B w_inject");
+
+            // Sticky-error fail-closed: pre-existing CUDA error must cause immediate false without mutating r/r_bf16
+            // and without clearing the sticky error.
+            ck(cudaMemcpyAsync(d_r, h_r_src.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D r guard");
+            ck(cudaMemcpyAsync(d_r16, h_r16_src.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "H2D r16 guard");
+            ck(cudaStreamSynchronize(st), "sync guard");
+
+            // Trigger harmless sticky cudaErrorInvalidValue for f32 check.
+            (void) cudaMemcpyAsync(nullptr, d_r, 4, cudaMemcpyDeviceToDevice, st);
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("sticky-error setup failed to produce cudaErrorInvalidValue (f32)");
+            }
+            expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                        2048, 4, rows, eps, st), "f32 sticky-error fail-closed");
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("f32 sticky-error was swallowed instead of preserved");
+            }
+            if (cudaGetLastError() != cudaErrorInvalidValue) {
+                fail("f32 sticky-error clear mismatch");
+            }
+            ck(cudaStreamSynchronize(st), "sync f32 sticky guard");
+            verify_f32_bit_exact(d_download(d_r, r_elems), h_r_src, "f32 sticky-error r unchanged");
+
+            // Trigger harmless sticky cudaErrorInvalidValue for bf16 check.
+            (void) cudaMemcpyAsync(nullptr, d_r, 4, cudaMemcpyDeviceToDevice, st);
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("sticky-error setup failed to produce cudaErrorInvalidValue (bf16)");
+            }
+            expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj, d_wnorm, d_winj,
+                                                             1.0f, d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                         "bf16 sticky-error fail-closed");
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("bf16 sticky-error was swallowed instead of preserved");
+            }
+            if (cudaGetLastError() != cudaErrorInvalidValue) {
+                fail("bf16 sticky-error clear mismatch");
+            }
+            ck(cudaStreamSynchronize(st), "sync bf16 sticky guard");
+            verify_u16_bit_exact(d_download(d_r16, r_elems), h_r16_src, "bf16 sticky-error r_bf16 unchanged");
+
+            cudaFree(d_inj_a16);
+            cudaFree(d_inj_a2);
+            cudaFree(d_winj_buf);
+        }
+
+        cudaFree(d_r);
+        cudaFree(d_r16);
+        cudaFree(d_bo);
+        cudaFree(d_pinj);
+        cudaFree(d_rs);
+        cudaFree(d_inj);
+        cudaFree(d_act);
+    }
+
+    cudaFree(d_wnorm);
+    cudaFree(d_winj);
+    std::printf("[PASS] test_gr_norm_inject_fuse (0-ULP r/r_bf16/rs/q8_act across FP32+BF16 all 6 modes, rows=1..1024, "
+                "scale=1/0.75, edge rows, vs gemm_q8_0 worst max_abs=%.2e rel_l2=%.2e, vs CPU worst max_abs=%.2e rel_l2=%.2e, fail-closed)\n",
+                worst_abs_gpu, worst_rel_gpu, worst_abs_cpu, worst_rel_cpu);
+}
+
+// ============================================================================
+// Test 12: DenseTc::mul_f32_tf32 small F32 prefill parity & negative guards
+// ============================================================================
+void test_mul_f32_tf32(std::mt19937& rng, cudaStream_t st) {
+    static_assert(DenseTc::f32_small_tf32_eligible(2048, 32, 32, 128), "ssm_alpha n=128");
+    static_assert(DenseTc::f32_small_tf32_eligible(2048, 256, 256, 1024), "ffn_gate_inp n=1024");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 32, 32, 64), "n=64 rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 16, 16, 128), "n_out=16 rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 512, 512, 128), "n_out=512 rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 64, 32, 128), "per != n_out rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(260, 64, 64, 128), "n_in=260 rejected");
+
+    void* blas = blas_create(st);
+    if (!blas) fail("test_mul_f32_tf32: blas_create returned nullptr");
+
+    DenseTc dtc(false);
+    double worst_max_rel = 0.0;
+    double worst_rel_l2 = 0.0;
+    double worst_cos = 1.0;
+
+    for (int n_out : {32, 256}) {
+        for (int n : {128, 1024}) {
+            constexpr int n_in = 2048;
+            const auto h_w = make_randn(static_cast<size_t>(n_out) * n_in, rng, 0.05f);
+            const auto h_x = make_randn(static_cast<size_t>(n) * n_in, rng, 1.0f);
+            const size_t out_elems = static_cast<size_t>(n) * n_out;
+
+            float* d_w = d_upload(h_w);
+            float* d_x = d_upload(h_x);
+            float* d_ref = d_alloc<float>(out_elems);
+            float* d_got = d_alloc<float>(out_elems);
+
+            ck(cudaMemsetAsync(d_ref, 0xA5, out_elems * sizeof(float), st), "poison tf32 ref");
+            ck(cudaMemsetAsync(d_got, 0x5A, out_elems * sizeof(float), st), "poison tf32 got");
+
+            gemm_f32(blas, d_w, d_x, d_ref, n_in, n_out, n_out, n);
+            if (!dtc.mul_f32_tf32(blas, d_w, d_x, d_got, n_in, n_out, n, st)) {
+                fail("DenseTc::mul_f32_tf32 returned false on eligible SM80+ shape");
+            }
+            if (dtc.has_scratch()) {
+                fail("DenseTc::mul_f32_tf32 must allocate zero scratch VRAM");
+            }
+            ck(cudaStreamSynchronize(st), "sync mul_f32_tf32");
+
+            const auto h_ref = d_download(d_ref, out_elems);
+            const auto h_got = d_download(d_got, out_elems);
+
+            double max_abs = 0.0;
+            double max_ref = 0.0;
+            double err_sq = 0.0;
+            double ref_sq = 0.0;
+            double got_sq = 0.0;
+            double dot = 0.0;
+            for (size_t i = 0; i < out_elems; ++i) {
+                const double r = static_cast<double>(h_ref[i]);
+                const double g = static_cast<double>(h_got[i]);
+                if (!std::isfinite(g)) fail("DenseTc::mul_f32_tf32 produced non-finite output");
+                max_abs = std::max(max_abs, std::fabs(g - r));
+                max_ref = std::max(max_ref, std::fabs(r));
+                err_sq += (g - r) * (g - r);
+                ref_sq += r * r;
+                got_sq += g * g;
+                dot += g * r;
+            }
+            const double max_rel = (max_ref > 0.0) ? (max_abs / max_ref) : max_abs;
+            const double rel_l2 = (ref_sq > 0.0) ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+            const double cos_sim = (ref_sq > 0.0 && got_sq > 0.0) ? (dot / std::sqrt(ref_sq * got_sq)) : 0.0;
+
+            worst_max_rel = std::max(worst_max_rel, max_rel);
+            worst_rel_l2 = std::max(worst_rel_l2, rel_l2);
+            worst_cos = std::min(worst_cos, cos_sim);
+
+            if (max_rel >= 2e-3 || rel_l2 >= 2e-3 || cos_sim <= 0.99999) {
+                std::fprintf(stderr,
+                             "FAIL mul_f32_tf32 (2048x%d n=%d): max_rel=%.3e rel_l2=%.3e cos_sim=%.8f\n",
+                             n_out, n, max_rel, rel_l2, cos_sim);
+                std::exit(1);
+            }
+
+            cudaFree(d_w);
+            cudaFree(d_x);
+            cudaFree(d_ref);
+            cudaFree(d_got);
+        }
+    }
+
+    // Negative guard cases must return false cleanly without modifying `y`.
+    {
+        constexpr size_t kNegElems = 512u * 128u;
+        float* d_w = d_alloc<float>(2048u * 512u);
+        float* d_x = d_alloc<float>(2048u * 128u);
+        float* d_y = d_alloc<float>(kNegElems);
+        ck(cudaMemsetAsync(d_y, 0xA5, kNegElems * sizeof(float), st), "poison neg y");
+        ck(cudaStreamSynchronize(st), "sync poison neg y");
+
+        cudaStream_t st_other = nullptr;
+        ck(cudaStreamCreate(&st_other), "cudaStreamCreate st_other");
+
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 32, 64, st)) fail("neg guard n=64 must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 16, 128, st)) fail("neg guard n_out=16 must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 512, 128, st)) fail("neg guard n_out=512 must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 260, 64, 128, st)) fail("neg guard n_in=260 must return false");
+        if (dtc.mul_f32_tf32(nullptr, d_w, d_x, d_y, 2048, 32, 128, st)) fail("neg guard blas=null must return false");
+        if (dtc.mul_f32_tf32(blas, nullptr, d_x, d_y, 2048, 32, 128, st)) fail("neg guard w=null must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, nullptr, d_y, 2048, 32, 128, st)) fail("neg guard x=null must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, nullptr, 2048, 32, 128, st)) fail("neg guard y=null must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 32, 128, st_other))
+            fail("neg guard mismatched stream must return false");
+
+        ck(cudaStreamSynchronize(st), "sync neg checks");
+        const auto h_bytes = d_download(reinterpret_cast<const uint8_t*>(d_y), kNegElems * sizeof(float));
+        for (size_t i = 0; i < h_bytes.size(); ++i) {
+            if (h_bytes[i] != 0xA5u) fail("DenseTc::mul_f32_tf32 negative guard modified y");
+        }
+
+        ck(cudaStreamDestroy(st_other), "cudaStreamDestroy st_other");
+        cudaFree(d_w);
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
+
+    blas_destroy(blas);
+    std::printf("[PASS] test_mul_f32_tf32 (max_rel=%.3e rel_l2=%.3e cos_sim=%.8f, zero scratch, neg guards ok)\n",
+                worst_max_rel, worst_rel_l2, worst_cos);
+}
+
 }  // namespace
 
 int main() {
@@ -2440,6 +3134,8 @@ int main() {
     test_dense_tc_bf16_prefill(rng, st);
     test_gdn_prompt_bf16(rng, st);
     test_qsa_bf16_consumers(rng, st);
+    test_gr_norm_inject_fuse(rng, st);
+    test_mul_f32_tf32(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL PASS\n");

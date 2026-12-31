@@ -17,6 +17,7 @@
 #include "qsa_idx_f16_helpers.cuh"
 #include "qsa_topk_split_cuda.hpp"
 #include "qwen4_gr_planes_mma.hpp"
+#include "qwen4_gr_up_overlap_ada.hpp"
 #include "qwen4_cu_common.cuh"
 #include "qwen4_kernels.hpp"
 #if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
@@ -1052,49 +1053,6 @@ q4_bf16_to_f32_reverse_single_cta_kernel(float* buf, size_t n) {
         __syncthreads();
         if (idx < n) buf[idx] = val;
         __syncthreads();
-    }
-}
-
-// BF16-input per-head RMSNorm + RoPE (matches kernels.cu::head_norm_rope_kernel<false> bit-for-bit, STACK:0).
-__global__ void __launch_bounds__(256)
-q4_head_norm_rope_bf16_kernel(const uint16_t* __restrict__ x, int x_stride, const float* __restrict__ w,
-                              float* __restrict__ y, int dim, int heads, int n_rot, float theta_scale,
-                              const float* __restrict__ freq, long long pos, float eps,
-                              const int32_t* __restrict__ axes, int sections,
-                              const long long* __restrict__ at) {
-    __shared__ float part[8];
-    const uint16_t* xr = x + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(x_stride);
-    float* yr = y + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(dim);
-    float ss = 0.0f;
-    for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-        const float v = __uint_as_float(static_cast<uint32_t>(xr[i]) << 16);
-        ss += v * v;
-    }
-    ss = warp_sum(ss);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
-    __syncthreads();
-    ss = 0.0f;
-    for (int k = 0; k < static_cast<int>(blockDim.x) / 32; ++k) ss += part[k];
-    __syncthreads();
-    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
-    const int tok = static_cast<int>(blockIdx.x) / heads;
-    const float own = float((at ? *at : pos) + tok);
-    const int half = n_rot / 2;
-    for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-        if (i >= n_rot) {
-            const float vi = __uint_as_float(static_cast<uint32_t>(xr[i]) << 16);
-            yr[i] = w ? vi * scale * w[i] : vi * scale;
-            continue;
-        }
-        const int j = i < half ? i : i - half;
-        const float p = axes ? float(axes[static_cast<size_t>(tok) * 3 + (j % sections) % 3]) : own;
-        const float turn = p * powf(theta_scale, float(j));
-        const float theta = freq ? turn / freq[j] : turn;
-        const float v0 = __uint_as_float(static_cast<uint32_t>(xr[j]) << 16);
-        const float v1 = __uint_as_float(static_cast<uint32_t>(xr[j + half]) << 16);
-        const float x0 = w ? v0 * scale * w[j] : v0 * scale;
-        const float x1 = w ? v1 * scale * w[j + half] : v1 * scale;
-        yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
     }
 }
 
@@ -8722,15 +8680,6 @@ void q4_bf16_to_f32_inplace(float* buf, void* scratch, size_t n, void* stream) {
     launched("q4_bf16_to_f32_inplace");
 }
 
-void q4_head_norm_rope_bf16(const uint16_t* x_bf16, int x_stride, const float* w, float* y, int dim, int heads,
-                            int n_rot, float theta_scale, int64_t pos, int rows, float eps, void* stream,
-                            const float* freq, const int32_t* axes, int sections, const long long* at) {
-    if (rows <= 0 || heads <= 0) return;
-    q4_head_norm_rope_bf16_kernel<<<static_cast<unsigned>(rows * heads), dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
-        x_bf16, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, static_cast<long long>(pos), eps, axes, sections, at);
-    launched("q4_head_norm_rope_bf16");
-}
-
 void q4_mul_sigmoid_bf16_gate(float* y, const uint16_t* gate_bf16, int n, int rows, int g_stride, void* stream) {
     if (rows <= 0 || n <= 0) return;
     const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>((n + 255) / 256));
@@ -8853,6 +8802,10 @@ bool q4_gr_up_mean_tc_q8p_bf16(const uint16_t* lo, const uint16_t* wup, const ui
     int8_t* codes = static_cast<int8_t*>(q8p_out);
     float* scales = q8p_fuse::act_scales(q8p_out, n, n_embd);
     const int64_t sc_ld = q8p_fuse::act_scale_ld(n);
+    if (q4_gr_up_overlap_ada_try(lo, wup, r_bf16, rs, w_norm, mixed, codes, scales, sc_ld, n, n_embd, k, mixed_mode,
+                                 stream)) {
+        return true;
+    }
     const dim3 grid(static_cast<unsigned>(n_embd / 32), static_cast<unsigned>((n + 127) / 128));
     if (mixed_mode == 0) {
         q4_gr_up_mean_tc_q8p_bf16_kernel<0><<<grid, 256, 0, cs(stream)>>>(
@@ -16100,22 +16053,10 @@ void q4_extract_likeliest_tokens(const Likeliest* in, int32_t* out_tok, int n, v
 bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept {
     if (n_embd <= 0) return false;
     switch (tok_type) {
-    case 0u:
-    case 1u:
-    case 30u:
-        return true;
-    case 2u:
-    case 6u:
-    case 8u:
-    case 20u:
-        return (n_embd & 31) == 0;
-    case 12u:
-    case 13u:
-    case 14u:
-    case 23u:
-        return (n_embd & 255) == 0;
-    default:
-        return false;
+    case 0u: case 1u: case 30u: return true;
+    case 2u: case 6u: case 8u: case 20u: return (n_embd & 31) == 0;
+    case 12u: case 13u: case 14u: case 23u: return (n_embd & 255) == 0;
+    default: return false;
     }
 }
 
@@ -16131,5 +16072,16 @@ void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_byt
                d_tokens, out, n_embd, streams, scale);
     launched("q4_embed_gather");
 }
+
+namespace qwen4_preload_detail {
+void preload_qwen4_cubins() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_gr_norm_rs_q8_planes_bf16_kernel<true, true, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_gr_norm_rs_q8_planes_bf16_kernel<false, false, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_embed_gather_kernel));
+#endif
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
