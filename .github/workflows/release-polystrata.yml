@@ -232,7 +232,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: rel-ccache-linux-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**') }}
+          key: rel-ccache-linux-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**', 'terminal/tools/omni/**') }}
           restore-keys: rel-ccache-linux-cuda13-
 
       - name: Restore Python packaging cache
@@ -373,7 +373,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: rel-ccache-macos-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**') }}
+          key: rel-ccache-macos-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**', 'terminal/tools/omni/**') }}
           restore-keys: rel-ccache-macos-metal-
 
       - name: Restore Python packaging cache
@@ -557,7 +557,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: rel-ccache-win-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**') }}
+          key: rel-ccache-win-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**', 'terminal/tools/omni/**') }}
           restore-keys: rel-ccache-win-cuda13-
 
       - name: Restore Python packaging cache
