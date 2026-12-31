@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """PolyStrata from a terminal: launch Coding Agents, run doctor/update, chat, and benchmark.
 
+    python polystrata.py setup [--family qwen4 --yes]
+    python polystrata.py serve [MODEL_OR_GGUF] [--port 8080]
     python polystrata.py claude [--port 8080] [-- <claude args...>]
     python polystrata.py codex [--port 8080] [-- <codex args...>]
     python polystrata.py opencode [--port 8080] [-- <opencode args...>]
@@ -90,12 +92,18 @@ class Server:
                 self.child.kill()
 
 
+def _installed_models() -> list[dict]:
+    from polystrata_cli import user_dirs
+
+    return registry.discover_dirs(user_dirs.config_search_dirs(ROOT))
+
+
 def entry_of(name: str) -> dict:
-    models = registry.discover(ROOT)
+    models = _installed_models()
     e = registry.find(models, name)
     if e is None:
         raise SystemExit(f"polystrata: no model named {name!r}.  Installed: " +
-                         (", ".join(m["id"] for m in models) or "none (run setup first)"))
+                         (", ".join(m["id"] for m in models) or "none (run `polystrata setup` or `polystrata serve /path/to/model.gguf`)"))
     if e["status"] == "unavailable":
         raise SystemExit(f"polystrata: {e['id']} cannot run: {e['problem']}")
     return e
@@ -111,14 +119,20 @@ def port_of(entry: dict, asked: int | None) -> int:
 
 
 def list_models(port: int | None, key: str) -> int:
-    models = registry.discover(ROOT)
-    if not models:
-        print("no model is installed: run setup (START-HERE.bat, or ./setup.sh)")
-        return 1
+    models = _installed_models()
     code, out = terminal.api(f"http://127.0.0.1:{port or 8080}", "/api/models/current", None, key, timeout=3)
-    current = (out.get("model") or {}).get("id") if code == 200 and out.get("loaded") else None
+    if code == 200 and isinstance(out, dict) and out.get("loaded"):
+        model_obj = out.get("model")
+        current = (model_obj.get("id") if isinstance(model_obj, dict) else None) or out.get("name")
+    else:
+        current = None
+    if not models and not current:
+        print("no model is installed: run `polystrata setup` or `polystrata serve /path/to/model.gguf`")
+        return 1
     for e in models:
         print(registry.line(e, current))
+    if current and current not in {e.get("id") for e in models}:
+        print(f"* {current:<28} running (direct GGUF)")
     if current:
         print(f"\n* in memory now (the server on port {port or 8080})")
     return 0
@@ -262,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
         product_version,
         run_agent_cli,
         run_doctor_cli,
+        run_serve_cli,
+        run_setup_cli,
         run_update_cli,
     )
 
@@ -271,6 +287,17 @@ def main(argv: list[str] | None = None) -> int:
         if first in ("--version", "-V"):
             print(f"PolyStrata {product_version()}")
             return 0
+        if first == "setup":
+            sub_args = args[1:]
+            if not _has_any_flag_before_sep(sub_args, ("-h", "--help")):
+                _notify_update_safe("setup")
+            return run_setup_cli(sub_args)
+        if first == "serve":
+            sub_args = args[1:]
+            if not _has_any_flag_before_sep(sub_args, ("-h", "--help")):
+                dry_json = _has_flag_before_sep(sub_args, "--dry-run") and _has_flag_before_sep(sub_args, "--json")
+                _notify_update_safe("serve", as_json=dry_json)
+            return run_serve_cli(sub_args)
         if first.lower() in set(agent_command_names()):
             sub_args = args[1:]
             if not _has_any_flag_before_sep(sub_args, ("-h", "--help")):
