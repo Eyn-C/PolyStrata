@@ -4305,6 +4305,1001 @@ void test_auto_pool_plan_and_planned_pool_bytes() {
     }
 }
 
+void test_aimd_predict_partial_cache_pending_and_cap_room() {
+    // Compile-time constexpr checks on constants, pending-runtime calculation, and cap-room arithmetic.
+    static_assert(kMetalPredictPendingScratchKvBytes == (size_t(768) << 20));
+    static_assert(kMetalPredictPendingStageFallbackBytes == (size_t(330) << 20));
+    static_assert(kMetalPredictPendingDrafterBytes == (size_t(256) << 20));
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(false, false, 0, true) ==
+                  size_t(768 + 330 + 256) * MiB);
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(false, false, size_t(200) * MiB, false) ==
+                  size_t(768 + 200) * MiB);
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(true, true, size_t(200) * MiB, false) == 0);
+    static_assert(metal_predict_partial_cache_pending_bytes_calc(false, false, SIZE_MAX, true) == SIZE_MAX);
+    static_assert(metal_predict_partial_cache_cap_room_calc(SIZE_MAX, size_t(4096) * MiB, 0,
+                                                            size_t(1354) * MiB) == SIZE_MAX);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(4000) * MiB, 0,
+                                                            size_t(1354) * MiB) == size_t(8736) * MiB);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(12000) * MiB,
+                                                            size_t(8000) * MiB, 0) == size_t(10090) * MiB);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(1000) * MiB, size_t(4000) * MiB, 0,
+                                                            size_t(1354) * MiB) == 0);
+    static_assert(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(4000) * MiB, 0,
+                                                            SIZE_MAX) == 0);
+
+    // 1. <= 18 GiB (0, 16 GiB, exact 18 GiB): metal_predict_partial_cache_aimd_avail_calc stays 100%
+    //    byte-identical to baseline (no pending_rt deduction, no post-fill addback).
+    for (uint64_t ram : {uint64_t(0), 16 * GiB, 18 * GiB}) {
+        const size_t avail_pre = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(9000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/8000 * MiB, /*host_reserve=*/size_t(1536) * MiB,
+            /*eff_cap=*/size_t(8614) * MiB, /*eff_fp=*/size_t(2600) * MiB,
+            /*held=*/0, ram, /*pending_rt=*/size_t(1354) * MiB);
+        CHECK(avail_pre == size_t(8614 - 2600) * MiB);
+        CHECK(size_t(15000) * MiB > avail_pre);
+
+        const size_t avail_post = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(7000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/6000 * MiB, /*host_reserve=*/size_t(1536) * MiB,
+            /*eff_cap=*/size_t(8614) * MiB, /*eff_fp=*/size_t(4600) * MiB,
+            /*held=*/size_t(2000) * MiB, ram, /*pending_rt=*/0);
+        CHECK(avail_post == size_t(8614 - 4600) * MiB);
+    }
+
+    // 2. 24 GiB M3 (~14336 MiB start_cap with 18 GiB rec_wset):
+    //    - 35B MoE (~11.3..15 GiB experts, ~2.5 GiB dense): deducting pending_rt (1354 MiB) without
+    //      double-deducting reserve/ext yields cap_room < all_expert_bytes -> partial=true!
+    //    - Small 9B MoE (~3.5 GiB experts, ~1.5 GiB dense): fits comfortably pre-fill AND post-fill -> false.
+    {
+        const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(24 * GiB, 18 * GiB);
+        const size_t pending_early =
+            metal_predict_partial_cache_pending_bytes_calc(/*scratch=*/false, /*stage=*/false, 0, /*drafter=*/true);
+        CHECK(pending_early == size_t(1354) * MiB);
+
+        const size_t cap_room_35b_early = metal_predict_partial_cache_cap_room_calc(
+            env24.start_cap_bytes, size_t(2500) * MiB, /*held=*/0, pending_early);
+        CHECK(cap_room_35b_early == env24.start_cap_bytes - size_t(2500 + 1354) * MiB);
+        CHECK(size_t(11300) * MiB > cap_room_35b_early);
+
+        // With explicit --vram-reserve-mib 1536 (ext=1280 MiB, eff_cap=start_cap-1280):
+        // cap_room deducts ext ONCE (via eff_cap) and does NOT double-deduct reserve (1536 MiB).
+        const size_t ext = size_t(1280) * MiB;
+        const size_t eff_cap_ext = env24.start_cap_bytes - ext;
+        const size_t avail_with_res = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(15000) * MiB, /*reserve=*/size_t(1536) * MiB,
+            /*host_mem=*/15000 * MiB, env24.host_reserve_bytes,
+            eff_cap_ext, /*eff_fp=*/size_t(2500) * MiB, /*held=*/0, 24 * GiB, pending_early);
+        CHECK(avail_with_res == eff_cap_ext - size_t(2500 + 1354) * MiB);
+
+        // Even at load_shape() before dense weights load (eff_fp ~ 100 MiB, all_expert_bytes ~ GGUF 19 GiB),
+        // deducting pending_rt still classifies 35B MoE as partial=true and small 9B MoE as all-cached=false.
+        const size_t cap_room_shape = metal_predict_partial_cache_cap_room_calc(
+            env24.start_cap_bytes, size_t(100) * MiB, /*held=*/0, pending_early);
+        CHECK(size_t(19000) * MiB > cap_room_shape);
+        CHECK(size_t(5000) * MiB <= cap_room_shape);
+
+        // Small 9B MoE (3.5 GiB experts, 1.5 GiB dense): fits comfortably pre-fill -> partial=false.
+        const size_t cap_room_9b = metal_predict_partial_cache_cap_room_calc(
+            env24.start_cap_bytes, size_t(1500) * MiB, /*held=*/0, pending_early);
+        CHECK(size_t(3584) * MiB <= cap_room_9b);
+
+        // Post-fill runtime query (e.g. batch_window_rows_cap() after filling 10 GiB all-cached experts):
+        // adding held_cache_bytes back to free_b and host_mem and subtracting from eff_fp keeps partial=false!
+        const size_t held_10g = size_t(10000) * MiB;
+        const size_t avail_24g_post = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(2000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/5000 * MiB, env24.host_reserve_bytes,
+            env24.start_cap_bytes, /*eff_fp=*/size_t(2500) * MiB + held_10g,
+            held_10g, 24 * GiB, /*pending_rt=*/0);
+        CHECK(avail_24g_post == size_t(2000) * MiB + held_10g - size_t(256) * MiB);
+        CHECK(held_10g <= avail_24g_post);
+    }
+
+    // 3. 64 GiB M5 Pro (continuous AIMD envelope ~43.5 GiB start_cap): both pre-fill and post-fill
+    //    comfortably exceed 35B MoE expert bytes (~15..19 GiB) -> partial=false; also check SIZE_MAX.
+    {
+        const MetalAimdEnvelope env64 = metal_aimd_envelope_calc(64 * GiB, 48 * GiB);
+        CHECK(env64.start_cap_bytes == size_t(44544) * MiB);
+        const size_t pending =
+            metal_predict_partial_cache_pending_bytes_calc(false, false, size_t(512) * MiB, true);
+        CHECK(pending == size_t(768 + 512 + 256) * MiB);
+        const size_t cap_room = metal_predict_partial_cache_cap_room_calc(
+            env64.start_cap_bytes, size_t(4000) * MiB, /*held=*/0, pending);
+        CHECK(cap_room == env64.start_cap_bytes - size_t(4000 + 1536) * MiB);
+        CHECK(size_t(15000) * MiB <= cap_room);
+        CHECK(size_t(19000) * MiB <= cap_room);
+
+        // Post-fill 64 GiB 35B MoE (15 GiB experts already resident): stays partial=false.
+        const size_t held_15g = size_t(15000) * MiB;
+        const size_t avail_64g_post = metal_predict_partial_cache_aimd_avail_calc(
+            /*free_b=*/size_t(10000) * MiB, /*reserve=*/size_t(256) * MiB,
+            /*host_mem=*/12000 * MiB, env64.host_reserve_bytes,
+            env64.start_cap_bytes, /*eff_fp=*/size_t(4000) * MiB + held_15g,
+            held_15g, 64 * GiB, /*pending_rt=*/0);
+        CHECK(avail_64g_post == size_t(12000) * MiB + held_15g - env64.host_reserve_bytes);
+        CHECK(held_15g <= avail_64g_post);
+
+        CHECK(metal_predict_partial_cache_cap_room_calc(
+                  SIZE_MAX, size_t(4000) * MiB, /*held=*/0, pending) == SIZE_MAX);
+    }
+
+    // 4. Subsequent call after expert cache allocation (held_cache_bytes > 0):
+    //    must subtract held_cache_bytes from eff_fp so already-held expert slabs are NEVER double-deducted.
+    {
+        constexpr size_t kCap = size_t(14090) * MiB;
+        constexpr size_t kDense = size_t(2800) * MiB;
+        constexpr size_t kHeld = size_t(8000) * MiB;
+        const size_t before_alloc =
+            metal_predict_partial_cache_cap_room_calc(kCap, kDense, /*held=*/0, /*pending=*/0);
+        const size_t after_alloc =
+            metal_predict_partial_cache_cap_room_calc(kCap, kDense + kHeld, kHeld, /*pending=*/0);
+        CHECK(after_alloc == before_alloc);
+        CHECK(after_alloc == kCap - kDense);
+        // held_cache_bytes > eff_fp saturates non_cache_fp cleanly to 0 (no unsigned underflow).
+        CHECK(metal_predict_partial_cache_cap_room_calc(kCap, size_t(500) * MiB, size_t(1000) * MiB, 0) == kCap);
+    }
+
+    // 5. Overflow / saturation safety near SIZE_MAX.
+    {
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(false, false, SIZE_MAX - MiB, true) == SIZE_MAX);
+        CHECK(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, SIZE_MAX - MiB, 0,
+                                                        size_t(1024) * MiB) == 0);
+        CHECK(metal_predict_partial_cache_cap_room_calc(size_t(14090) * MiB, size_t(100) * MiB, 0,
+                                                        SIZE_MAX - MiB) == 0);
+    }
+}
+
+void test_aimd_effective_cap_ram_tier_matrix() {
+    constexpr size_t kAimdStart16 = size_t(8614) * MiB;
+    constexpr size_t kSmallCap16 = size_t(7864) * MiB;
+    constexpr size_t kExpectedFlatCap16 = kSmallCap16 + kMetalAimdFlatPrefillExtraBytes; // 8120 MiB
+    constexpr size_t kAimdStart24 = size_t(14090) * MiB;
+    constexpr size_t kAimdCalm24 = size_t(16640) * MiB;
+    constexpr size_t kAimdRetreated24 = size_t(11500) * MiB;
+    constexpr size_t kSmallCap24 = size_t(11796) * MiB;
+
+    // Compile-time verification across <= 18 GiB, exact 18 GiB vs 18 GiB + 1, 24 GiB non-flat vs flat, and SIZE_MAX.
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true, 0, kAimdStart16, false) ==
+                  kExpectedFlatCap16);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true, 16 * GiB, kAimdStart16, false) ==
+                  kExpectedFlatCap16);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true, 18 * GiB, kAimdStart16, false) ==
+                  kExpectedFlatCap16);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 18 * GiB + 1, kAimdStart24, false) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 18 * GiB + 1, kAimdStart24, true) ==
+                  kAimdStart24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart24, kSmallCap24, true, 24 * GiB, kAimdStart24, false) ==
+                  kAimdStart24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 24 * GiB, kAimdStart24, false) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdRetreated24, kSmallCap24, true, 24 * GiB, kAimdStart24, false) ==
+                  kAimdRetreated24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 24 * GiB, kAimdStart24, true) ==
+                  kAimdStart24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdRetreated24, kSmallCap24, true, 24 * GiB, kAimdStart24, true) ==
+                  kAimdRetreated24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, true, 24 * GiB, SIZE_MAX, true) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(SIZE_MAX, kSmallCap24, true, 24 * GiB, kAimdStart24, true) ==
+                  SIZE_MAX);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, SIZE_MAX, true, 24 * GiB, kAimdStart24, true) ==
+                  kAimdCalm24);
+    static_assert(metal_aimd_effective_cap_calc(kAimdCalm24, kSmallCap24, false, 24 * GiB, kAimdStart24, true) ==
+                  kAimdCalm24);
+
+    // 1. <= 18 GiB (0, 16 GiB, exact 18 GiB): 6-arg overload is 100% byte-identical to 3-arg overload.
+    for (uint64_t ram : {uint64_t(0), 16 * GiB, 18 * GiB}) {
+        for (size_t cap : {size_t(7000 * MiB), kAimdStart16, size_t(10000 * MiB), SIZE_MAX}) {
+            for (bool prompt_on : {false, true}) {
+                const size_t legacy3 = metal_aimd_effective_cap_calc(cap, kSmallCap16, prompt_on);
+                for (bool flat_on : {false, true}) {
+                    CHECK(metal_aimd_effective_cap_calc(cap, kSmallCap16, prompt_on, ram, kAimdStart16, flat_on) ==
+                          legacy3);
+                }
+            }
+        }
+    }
+
+    // 2. 24 GiB (> 18 GiB):
+    //    - Non-flat prompt prefill preserves live aimd_cap_bytes (start_cap, calm_cap, or MD-retreated lower cap)
+    //      with zero 48%+256 MiB cliff.
+    //    - Heavy flat prefill smoothly caps calm_cap down to start_cap while preserving lower MD-retreated cap.
+    const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(24 * GiB, 18 * GiB);
+    const size_t small24 = metal_small_ram_cap_for_calc(24 * GiB, 0, false, kMetalVmPressureNormal);
+    CHECK(small24 + kMetalAimdFlatPrefillExtraBytes < env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(env24.start_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, false) ==
+          env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, false) ==
+          env24.calm_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(kAimdRetreated24, small24, true, 24 * GiB, env24.start_cap_bytes, false) ==
+          kAimdRetreated24);
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, true) ==
+          env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(env24.start_cap_bytes, small24, true, 24 * GiB, env24.start_cap_bytes, true) ==
+          env24.start_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(kAimdRetreated24, small24, true, 24 * GiB, env24.start_cap_bytes, true) ==
+          kAimdRetreated24);
+    // Pass-through when !prompt_prefill_active, aimd_cap == SIZE_MAX, or small_ram_cap == SIZE_MAX (e.g. 64 GiB).
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, small24, false, 24 * GiB, env24.start_cap_bytes, true) ==
+          env24.calm_cap_bytes);
+    CHECK(metal_aimd_effective_cap_calc(SIZE_MAX, small24, true, 24 * GiB, env24.start_cap_bytes, true) == SIZE_MAX);
+    CHECK(metal_aimd_effective_cap_calc(env24.calm_cap_bytes, SIZE_MAX, true, 64 * GiB, SIZE_MAX, true) ==
+          env24.calm_cap_bytes);
+}
+
+void test_aimd_consecutive_prompt_shrink_pending_free_reconciliation() {
+    static_assert(kMetalPromptPendingFreeTtlMs == 2000);
+
+    // Models consecutive proactive prompt shrink + allocation calls inside a single read()
+    // while XNU's ri_phys_footprint lags behind cudaFree(slab), verifying:
+    //   1. Net accounting invariant (`stale_fp - pending.freed_bytes == tracked`) across 3 consecutive
+    //      apply_calc calls (including deficit==0 consumption) and exhaustion to zero.
+    //   2. Embedded prompt_owned / prompt_ts_ms + read-side metal_pending_free_effective_calc() gating
+    //      on !in_read and 2000 ms TTL (zero stale reads after InReadGuard exits before end_read()).
+    //   3. Cross-TTL-boundary capture: when shrink crosses the 2000 ms TTL, the newly installed snapshot
+    //      retains valid pre_file_backed and pre_vm baselines.
+    //   4. MetalPendingFreeGuard save/compose(prompt_owned=false)/restore atomic ownership transfer and
+    //      outer guard protection.
+    //   5. end_read() entry force_clear prevents stale prefill snapshots from over-crediting end_free_snap.
+    constexpr size_t kDensePlusKv = size_t(3800) * MiB;
+    constexpr size_t kHostOwn = size_t(200) * MiB;
+    constexpr size_t kInitialCache = size_t(9000) * MiB; // tracked total = 13000 MiB
+    constexpr size_t kTracked0 = kDensePlusKv + kHostOwn + kInitialCache;
+
+    MetalVmSample pre_vm{};
+    pre_vm.valid = true;
+    pre_vm.wired_bytes = 12000 * MiB;
+    pre_vm.reclaimable_bytes = 4000 * MiB;
+    pre_vm.proc_phys_footprint_valid = true;
+    pre_vm.proc_phys_footprint_bytes = uint64_t(kTracked0); // 13000 MiB
+    const std::optional<uint64_t> pre_fb = 4000 * MiB;
+
+    MetalPendingFreeSnapshot pending{};
+    CHECK(!pending.prompt_owned && pending.prompt_ts_ms == UINT64_MAX);
+
+    // 1a. Call #1 (t=1000ms): needs 600 MiB, whole-slab shrink frees 1024 MiB -> net_add = 424 MiB.
+    constexpr size_t kShrink1 = size_t(1024) * MiB;
+    constexpr size_t kAlloc1 = size_t(600) * MiB;
+    metal_prompt_pending_free_apply_calc(pending, kShrink1, kAlloc1, pre_fb, pre_vm, /*now_ms=*/1000);
+    CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000);
+    CHECK(pending.has_pending() && pending.freed_bytes == (kShrink1 - kAlloc1)); // 424 MiB
+    CHECK(pending.pre_vm.proc_phys_footprint_bytes == pre_vm.proc_phys_footprint_bytes);
+    const size_t tracked_1 = kTracked0 - kShrink1 + kAlloc1; // 12576 MiB
+    CHECK(size_t(pre_vm.proc_phys_footprint_bytes) - pending.freed_bytes == tracked_1);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_1 - kHostOwn, kHostOwn, pre_vm, pending) == tracked_1);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_1 - kHostOwn, kHostOwn, pre_vm, MetalPendingFreeSnapshot{}) ==
+          kTracked0);
+
+    // Read-side effective view: live while in_read && < 2000 ms; empty immediately on !in_read or >= 2000 ms or clock back.
+    CHECK(metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/2999).freed_bytes ==
+          size_t(424) * MiB);
+    CHECK(!metal_pending_free_effective_calc(pending, /*in_read=*/false, /*now_ms=*/1001).has_pending());
+    CHECK(!metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/3000).has_pending());
+    CHECK(!metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/999).has_pending());
+
+    // 1b. Call #2 (t=1100ms): deficit==0 (actual_freed==0), caller allocates 300 MiB -> consumes 300 MiB from pending.
+    constexpr size_t kAlloc2 = size_t(300) * MiB;
+    metal_prompt_pending_free_apply_calc(
+        pending, /*actual_freed=*/0, kAlloc2, std::nullopt, MetalVmSample{}, /*now_ms=*/1100);
+    CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000); // consumption does not extend original TTL
+    CHECK(pending.freed_bytes == size_t(124) * MiB); // 424 - 300
+    const size_t tracked_2 = tracked_1 + kAlloc2; // 12876 MiB
+    CHECK(size_t(pre_vm.proc_phys_footprint_bytes) - pending.freed_bytes == tracked_2);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_2 - kHostOwn, kHostOwn, pre_vm, pending) == tracked_2);
+
+    // 1c. Call #3 (t=1200ms): needs 330 MiB, slab shrink frees 512 MiB -> net_add = 182 MiB (total pending = 306 MiB).
+    constexpr size_t kShrink3 = size_t(512) * MiB;
+    constexpr size_t kAlloc3 = size_t(330) * MiB;
+    MetalVmSample vm_s3 = pre_vm;
+    vm_s3.proc_phys_footprint_bytes = uint64_t(kTracked0 + 999 * MiB);
+    metal_prompt_pending_free_apply_calc(pending, kShrink3, kAlloc3, pre_fb, vm_s3, /*now_ms=*/1200);
+    CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1200);
+    CHECK(pending.freed_bytes == size_t(306) * MiB); // 124 + 182
+    CHECK(pending.pre_vm.proc_phys_footprint_bytes == pre_vm.proc_phys_footprint_bytes); // original baseline kept
+    const size_t tracked_3 = tracked_2 - kShrink3 + kAlloc3; // 12694 MiB
+    CHECK(size_t(pre_vm.proc_phys_footprint_bytes) - pending.freed_bytes == tracked_3);
+    CHECK(metal_aimd_eff_proc_fp_calc(tracked_3 - kHostOwn, kHostOwn, pre_vm, pending) == tracked_3);
+
+    // Partial XNU settlement (-100 MiB) credits only remaining 206 MiB (zero double-crediting),
+    // and a large new alloc pushing tracked above reconciled_fp is immediately accounted via std::max.
+    {
+        MetalVmSample vm_partial = pre_vm;
+        vm_partial.proc_phys_footprint_bytes = pre_vm.proc_phys_footprint_bytes - 100 * MiB;
+        CHECK(metal_unreclaimed_self_fp_bytes_calc(pending, vm_partial) == size_t(206) * MiB);
+        CHECK(metal_aimd_eff_proc_fp_calc(tracked_3 - kHostOwn, kHostOwn, vm_partial, pending) == tracked_3);
+
+        const size_t big_tracked = tracked_3 + size_t(1000) * MiB; // 13694 MiB > stale 13000 MiB
+        CHECK(metal_aimd_eff_proc_fp_calc(big_tracked - kHostOwn, kHostOwn, pre_vm, pending) == big_tracked);
+    }
+
+    // 1d. Call #4 (t=1300ms): deficit==0 alloc of 500 MiB exhausts remaining 306 MiB -> fully cleared.
+    metal_prompt_pending_free_apply_calc(
+        pending, /*actual_freed=*/0, size_t(500) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/1300);
+    CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+    // 2. TTL (2000 ms) expiry in expire_calc() and apply_calc() (including cross-TTL-boundary baseline capture).
+    {
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        CHECK(pending.prompt_owned && pending.freed_bytes == size_t(512) * MiB && pending.prompt_ts_ms == 1000);
+
+        // 1999 ms elapsed -> still live.
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/2999, /*force_clear=*/false);
+        CHECK(pending.prompt_owned && pending.freed_bytes == size_t(512) * MiB && pending.prompt_ts_ms == 1000);
+
+        // Exact 2000 ms elapsed -> expired.
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/3000, /*force_clear=*/false);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+        // Backward clock (now_ms < prompt_ts_ms) -> expires safely without unsigned underflow.
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/5000);
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/4999, /*force_clear=*/false);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+        // Cross-TTL-boundary shrink (t=1000 installed; shrink finishes at t=3015 with freshly captured pre_fb2/pre_vm2):
+        // old 512 MiB snapshot expires FIRST, and new 400 MiB snapshot MUST retain valid pre_fb2 and pre_vm2!
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        const std::optional<uint64_t> pre_fb2 = 3600 * MiB;
+        MetalVmSample fresh_vm = pre_vm;
+        fresh_vm.proc_phys_footprint_bytes = uint64_t(14000) * MiB;
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(600) * MiB, size_t(200) * MiB, pre_fb2, fresh_vm, /*now_ms=*/3015);
+        CHECK(pending.prompt_owned && pending.prompt_ts_ms == 3015);
+        CHECK(pending.freed_bytes == size_t(400) * MiB); // NOT 512 + 400!
+        CHECK(pending.pre_file_backed == pre_fb2);
+        CHECK(pending.pre_vm.valid && pending.pre_vm.proc_phys_footprint_bytes == fresh_vm.proc_phys_footprint_bytes);
+
+        // Expiry inside apply_calc() on deficit==0 consumption path (t=5015ms >= 3015 + 2000).
+        metal_prompt_pending_free_apply_calc(
+            pending, /*actual_freed=*/0, size_t(100) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/5015);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+    }
+
+    // 3. MetalPendingFreeGuard save / compose(prompt_owned=false) / restore atomic ownership transfer
+    //    + strict protection of non-prompt guard snapshots against apply_calc() and expire_calc().
+    {
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(1024) * MiB, size_t(600) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000 && pending.freed_bytes == size_t(424) * MiB);
+
+        // Simulate MetalPendingFreeGuard entering cover() during read(): saves full struct (incl. prompt_owned/ts),
+        // composes non-prompt wired free -> composed snapshot has prompt_owned=false & prompt_ts_ms=UINT64_MAX.
+        const MetalPendingFreeSnapshot saved_by_guard = pending;
+        MetalPendingFreeSnapshot guard_snap = metal_compose_pending_free_snapshot(
+            metal_pending_free_effective_calc(pending, /*in_read=*/true, /*now_ms=*/1200),
+            size_t(500) * MiB, /*pageable=*/0, pre_fb, pre_vm);
+        CHECK(!guard_snap.prompt_owned && guard_snap.prompt_ts_ms == UINT64_MAX);
+        CHECK(guard_snap.freed_bytes == size_t(924) * MiB);
+        CHECK(guard_snap.pre_vm.proc_phys_footprint_bytes == pre_vm.proc_phys_footprint_bytes);
+        pending = guard_snap;
+
+        // Non-prompt snapshot passes through metal_pending_free_effective_calc even when !in_read or huge now_ms.
+        CHECK(metal_pending_free_effective_calc(pending, /*in_read=*/false, /*now_ms=*/999999999).freed_bytes ==
+              size_t(924) * MiB);
+
+        // While guard_snap is active, neither apply_calc nor expire_calc (even force_clear=true) may alter it.
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(1024) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1300);
+        metal_prompt_pending_free_apply_calc(
+            pending, /*actual_freed=*/0, size_t(500) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/999999);
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/999999, /*force_clear=*/false);
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/0, /*force_clear=*/true);
+        CHECK(!pending.prompt_owned && pending.prompt_ts_ms == UINT64_MAX);
+        CHECK(pending.freed_bytes == size_t(924) * MiB);
+
+        // Guard exit restores exact prompt_owned + prompt_ts_ms atomically (zero desync!).
+        pending = saved_by_guard;
+        CHECK(pending.prompt_owned && pending.prompt_ts_ms == 1000 && pending.freed_bytes == size_t(424) * MiB);
+        pending = {};
+    }
+
+    // 4. end_read() entry force_clear=true clears live prompt snapshot BEFORE composing end_free_snap,
+    //    preventing stale prefill freed_bytes/pre_vm from over-crediting end_read() reclaim.
+    {
+        metal_prompt_pending_free_apply_calc(
+            pending, size_t(712) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/1000);
+        CHECK(pending.prompt_owned && pending.freed_bytes == size_t(512) * MiB);
+
+        // end_read() starts at t=1500ms (still within 2000 ms TTL) and force-clears immediately.
+        metal_prompt_pending_free_expire_calc(pending, /*now_ms=*/0, /*force_clear=*/true);
+        CHECK(!pending.prompt_owned && !pending.has_pending() && pending.prompt_ts_ms == UINT64_MAX);
+
+        MetalVmSample pre_vm_end_read = pre_vm;
+        pre_vm_end_read.proc_phys_footprint_bytes = uint64_t(14200) * MiB;
+        const std::optional<uint64_t> pre_fb_end = 3500 * MiB;
+        const MetalPendingFreeSnapshot end_free_snap = metal_compose_pending_free_snapshot(
+            pending, /*wired_freed_bytes=*/size_t(1000) * MiB, /*pageable=*/0, pre_fb_end, pre_vm_end_read);
+        CHECK(!end_free_snap.prompt_owned && end_free_snap.prompt_ts_ms == UINT64_MAX);
+        CHECK(end_free_snap.freed_bytes == size_t(1000) * MiB); // NOT 1512 MiB!
+        CHECK(end_free_snap.pre_vm.proc_phys_footprint_bytes == pre_vm_end_read.proc_phys_footprint_bytes);
+        CHECK(end_free_snap.pre_file_backed == pre_fb_end);
+    }
+
+    // 5. metal_pending_free_deduct_bytes(), metal_cover() stage_alloc + outer-refill deduction math,
+    //    ensure_stage() OOM-retry alloc_need=0 math, and pre-load (n_moe==0) vs post-fill all_cached gating.
+    {
+        // (a) Wired-only deduction preserves prompt_owned + prompt_ts_ms; wired-then-pageable spillover
+        //     and full exhaustion clear cleanly to empty.
+        MetalPendingFreeSnapshot snap{};
+        snap.freed_bytes = size_t(500) * MiB;
+        snap.pageable_freed_bytes = size_t(100) * MiB;
+        snap.prompt_owned = true;
+        snap.prompt_ts_ms = 4200;
+        metal_pending_free_deduct_bytes(snap, 0);
+        CHECK(snap.freed_bytes == size_t(500) * MiB && snap.pageable_freed_bytes == size_t(100) * MiB &&
+              snap.prompt_owned && snap.prompt_ts_ms == 4200);
+        metal_pending_free_deduct_bytes(snap, size_t(200) * MiB);
+        CHECK(snap.freed_bytes == size_t(300) * MiB && snap.pageable_freed_bytes == size_t(100) * MiB &&
+              snap.prompt_owned && snap.prompt_ts_ms == 4200);
+        metal_pending_free_deduct_bytes(snap, size_t(350) * MiB);
+        CHECK(snap.freed_bytes == 0 && snap.pageable_freed_bytes == size_t(50) * MiB &&
+              snap.has_pending() && snap.prompt_owned);
+        metal_pending_free_deduct_bytes(snap, size_t(80) * MiB);
+        CHECK(!snap.has_pending() && !snap.prompt_owned && snap.prompt_ts_ms == UINT64_MAX);
+        // Empty no-op safety.
+        metal_pending_free_deduct_bytes(snap, size_t(64) * MiB);
+        CHECK(!snap.has_pending() && !snap.prompt_owned);
+
+        // (b) metal_cover() outer-refill consumption math with stage_alloc:
+        //     cache_freed=1024M, net_delta=100M, stage_alloc=330M -> total_alloc=430M, net_wired_freed=594M.
+        //     Refill=800M consumes 206M from outer prompt_owned 500M -> 294M left; refill<=594M consumes 0;
+        //     refill=1000M consumes 406M >= 294M -> clears outer snapshot.
+        const size_t cache_freed = size_t(1024) * MiB;
+        const size_t net_delta = size_t(100) * MiB;
+        const size_t stage_alloc = size_t(330) * MiB;
+        const size_t total_alloc = metal_sat_add_sz(net_delta, stage_alloc);
+        const size_t net_wired_freed = metal_sat_sub_sz(cache_freed, total_alloc);
+        CHECK(total_alloc == size_t(430) * MiB && net_wired_freed == size_t(594) * MiB);
+
+        MetalPendingFreeSnapshot outer{};
+        outer.freed_bytes = size_t(500) * MiB;
+        outer.prompt_owned = true;
+        outer.prompt_ts_ms = 5000;
+        metal_pending_free_deduct_bytes(outer, metal_sat_sub_sz(size_t(500) * MiB, net_wired_freed));
+        CHECK(outer.freed_bytes == size_t(500) * MiB && outer.prompt_owned);
+        metal_pending_free_deduct_bytes(outer, metal_sat_sub_sz(size_t(800) * MiB, net_wired_freed));
+        CHECK(outer.freed_bytes == size_t(294) * MiB && outer.prompt_owned && outer.prompt_ts_ms == 5000);
+        metal_pending_free_deduct_bytes(outer, metal_sat_sub_sz(size_t(1000) * MiB, net_wired_freed));
+        CHECK(!outer.has_pending() && !outer.prompt_owned && outer.prompt_ts_ms == UINT64_MAX);
+
+        // (c) ensure_stage() unified post-alloc deduction math: pre-try and catch shrinks both pass
+        //     alloc_need=0, and alloc_need (330M) is deducted once after dmalloc succeeds across all P0 tiers:
+        //     - P0 == 0: catch frees 1024M, post-try deducts 330M -> 694M (no +330M over-credit);
+        //     - 0 < P0 (100M) < 330M: catch frees 1024M -> 1124M, post-try deducts 330M -> 794M;
+        //     - P0 (500M) > 330M: catch frees 1024M -> 1524M, post-try deducts 330M -> 1194M.
+        {
+            MetalPendingFreeSnapshot s0{};
+            metal_prompt_pending_free_apply_calc(
+                s0, size_t(1024) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6000);
+            metal_prompt_pending_free_apply_calc(
+                s0, /*actual_freed=*/0, size_t(330) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/6010);
+            CHECK(s0.prompt_owned && s0.freed_bytes == size_t(694) * MiB);
+
+            MetalPendingFreeSnapshot s_lt{};
+            metal_prompt_pending_free_apply_calc(
+                s_lt, size_t(100) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6000);
+            metal_prompt_pending_free_apply_calc(
+                s_lt, size_t(1024) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6010);
+            metal_prompt_pending_free_apply_calc(
+                s_lt, /*actual_freed=*/0, size_t(330) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/6020);
+            CHECK(s_lt.prompt_owned && s_lt.freed_bytes == size_t(794) * MiB);
+
+            MetalPendingFreeSnapshot s_gt{};
+            metal_prompt_pending_free_apply_calc(
+                s_gt, size_t(700) * MiB, size_t(200) * MiB, pre_fb, pre_vm, /*now_ms=*/6000);
+            CHECK(s_gt.freed_bytes == size_t(500) * MiB);
+            metal_prompt_pending_free_apply_calc(
+                s_gt, size_t(1024) * MiB, /*allocated_need=*/0, pre_fb, pre_vm, /*now_ms=*/6010);
+            metal_prompt_pending_free_apply_calc(
+                s_gt, /*actual_freed=*/0, size_t(330) * MiB, std::nullopt, MetalVmSample{}, /*now_ms=*/6020);
+            CHECK(s_gt.prompt_owned && s_gt.freed_bytes == size_t(1194) * MiB);
+        }
+
+        // (d) Pre-load (n_moe == 0, cached == 0 == n_moe*n_expert) must still treat stage_alloc as false
+        //     (deducting stage_bytes_), whereas post-fill (n_moe > 0 && all_cached) treats stage as satisfied.
+        const auto stage_satisfied = [](bool stage_non_null, int n_moe, bool all_cached) {
+            return stage_non_null || (n_moe > 0 && all_cached);
+        };
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(
+                  /*scratch_alloc=*/true, stage_satisfied(false, /*n_moe=*/0, /*all_cached=*/true),
+                  size_t(330) * MiB, /*drafter_pending=*/false) == size_t(330) * MiB);
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(
+                  /*scratch_alloc=*/true, stage_satisfied(false, /*n_moe=*/24, /*all_cached=*/true),
+                  size_t(330) * MiB, /*drafter_pending=*/false) == 0);
+        CHECK(metal_predict_partial_cache_pending_bytes_calc(
+                  /*scratch_alloc=*/true, stage_satisfied(false, /*n_moe=*/24, /*all_cached=*/false),
+                  size_t(330) * MiB, /*drafter_pending=*/false) == size_t(330) * MiB);
+    }
+}
+
+void test_aimd_24gb_ai_ceiling_and_unwired_idle_guard() {
+    static_assert(kMetal24GbTierMaxBytes == (uint64_t(28) << 30), "24 GiB band upper bound must be 28 GiB");
+    static_assert(kMetal24GbAiActiveCeilingPct == 60, "24 GiB active AI ceiling percent must be 60%");
+    static_assert(kMetal24GbAiPromptMarginBytes == (uint64_t(1024) << 20), "24 GiB AI prompt margin must be 1024 MiB");
+    static_assert(!metal_aimd_is_24gb_band(0), "unknown RAM must stay outside 24 GiB band");
+    static_assert(!metal_aimd_is_24gb_band(16 * GiB), "16 GiB must stay outside 24 GiB band");
+    static_assert(!metal_aimd_is_24gb_band(18 * GiB), "18 GiB must stay outside 24 GiB band");
+    static_assert(metal_aimd_is_24gb_band(18 * GiB + 1), "18 GiB + 1 must enter 24 GiB band");
+    static_assert(metal_aimd_is_24gb_band(24 * GiB), "24 GiB must be inside 24 GiB band");
+    static_assert(metal_aimd_is_24gb_band(28 * GiB), "28 GiB must be inside 24 GiB band");
+    static_assert(!metal_aimd_is_24gb_band(28 * GiB + 1), "28 GiB + 1 must stay outside 24 GiB band");
+    static_assert(!metal_aimd_is_24gb_band(32 * GiB), "32 GiB must stay outside 24 GiB band");
+    static_assert(!metal_aimd_is_24gb_band(64 * GiB), "64 GiB must stay outside 24 GiB band");
+
+    // 1. Outside (18, 28] GiB (0 / 16G / 18G / 28G+1 / 32G / 64G): 100% byte-identical to baseline
+    //    (ai_ceiling == calm_cap_bytes, extra_margin == 0, both active and unwired_idle climb above start_cap).
+    for (uint64_t ram : {uint64_t(0), 16 * GiB, 18 * GiB, 28 * GiB + 1, 32 * GiB, 64 * GiB}) {
+        const MetalAimdEnvelope env = metal_aimd_envelope_calc(ram, 0);
+        CHECK(metal_aimd_ai_ceiling_calc(env, ram, /*unwired_idle=*/false) == env.calm_cap_bytes);
+        CHECK(metal_aimd_ai_ceiling_calc(env, ram, /*unwired_idle=*/true) == env.calm_cap_bytes);
+        if (ram == 0) continue;
+
+        // Baseline headroom (host_reserve + ai_step, zero extra prompt margin) allows climbing above start_cap.
+        const uint64_t exact_base_need =
+            metal_sat_add_u64(uint64_t(env.host_reserve_bytes), uint64_t(env.ai_step_bytes));
+        for (bool idle : {false, true}) {
+            MetalAimdState st{true, env.start_cap_bytes, env.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+            MetalAimdStepInput sin{};
+            sin.env = env;
+            sin.signal = MetalAimdSignal::Calm;
+            sin.eff_proc_fp = env.start_cap_bytes;
+            sin.avail_aimd_bytes = exact_base_need;
+            sin.eff_file_backed_bytes = exact_base_need;
+            sin.unwired_idle = idle;
+            sin.total_ram_bytes = ram;
+            sin.sample_spacing_ms = 5000;
+            sin.now_ms = 10000;
+            const auto r1 = metal_aimd_step_calc(st, sin);
+            CHECK(std::strcmp(r1.reason, "aimd-calm-confirm") == 0 && !r1.cap_changed);
+            sin.now_ms = 15000;
+            const auto r2 = metal_aimd_step_calc(st, sin);
+            CHECK(std::strcmp(r2.reason, "aimd-ai") == 0 && r2.cap_increased);
+            CHECK(st.cap_bytes == std::min(env.calm_cap_bytes, env.start_cap_bytes + env.ai_step_bytes));
+        }
+    }
+
+    // 2. Band boundaries inside (18, 28] GiB: 18G+1 / 20G / 24G (rec_wset = 0, 18186 MiB, 18 GiB) / 28G.
+    {
+        struct Case {
+            uint64_t ram;
+            uint64_t rec_wset;
+        };
+        for (const Case& c : {Case{18 * GiB + 1, 0},
+                              Case{20 * GiB, 0},
+                              Case{24 * GiB, 0},
+                              Case{24 * GiB, uint64_t(18186) * MiB},
+                              Case{24 * GiB, 18 * GiB},
+                              Case{28 * GiB, 0}}) {
+            const MetalAimdEnvelope env = metal_aimd_envelope_calc(c.ram, c.rec_wset);
+            const size_t lo = std::min(env.safe_floor_bytes, env.calm_cap_bytes);
+            CHECK(metal_aimd_ai_ceiling_calc(env, c.ram, /*unwired_idle=*/true) ==
+                  std::clamp(env.start_cap_bytes, lo, env.calm_cap_bytes));
+            const size_t want_active = std::clamp(
+                std::min(metal_sat_add_sz(env.start_cap_bytes, env.ai_step_bytes),
+                         metal_clamp_u64_to_sz(metal_pct_u64(c.ram, kMetal24GbAiActiveCeilingPct))),
+                lo, env.calm_cap_bytes);
+            CHECK(metal_aimd_ai_ceiling_calc(env, c.ram, /*unwired_idle=*/false) == want_active);
+            CHECK(want_active <= env.calm_cap_bytes);
+        }
+
+        // Exact M3 24 GiB numbers (rec_wset = 18186 MiB): start=14090M, active ceiling=14602M <= 60%(24G) < 15114M,
+        // calm_cap=16650M unchanged; with rec_wset = 18 GiB (start=14336M), 60% cap clamps 14848M -> 14745.6 MiB.
+        const MetalAimdEnvelope env_m3 = metal_aimd_envelope_calc(24 * GiB, uint64_t(18186) * MiB);
+        CHECK(env_m3.start_cap_bytes == size_t(14090) * MiB);
+        CHECK(env_m3.calm_cap_bytes == size_t(16650) * MiB);
+        CHECK(env_m3.ai_step_bytes == size_t(512) * MiB);
+        CHECK(metal_aimd_ai_ceiling_calc(env_m3, 24 * GiB, /*unwired_idle=*/true) == size_t(14090) * MiB);
+        CHECK(metal_aimd_ai_ceiling_calc(env_m3, 24 * GiB, /*unwired_idle=*/false) == size_t(14602) * MiB);
+        CHECK(size_t(14602) * MiB <= metal_clamp_u64_to_sz(metal_pct_u64(24 * GiB, kMetal24GbAiActiveCeilingPct)));
+        CHECK(size_t(14602) * MiB < size_t(15114) * MiB);
+
+        const MetalAimdEnvelope env_18g_wset = metal_aimd_envelope_calc(24 * GiB, 18 * GiB);
+        CHECK(env_18g_wset.start_cap_bytes == size_t(14336) * MiB);
+        CHECK(metal_aimd_ai_ceiling_calc(env_18g_wset, 24 * GiB, /*unwired_idle=*/false) ==
+              metal_clamp_u64_to_sz(metal_pct_u64(24 * GiB, kMetal24GbAiActiveCeilingPct)));
+
+        // Unbounded envelope stays SIZE_MAX; degenerate safe_floor > calm_cap clamps safely without UB.
+        MetalAimdEnvelope unbounded{};
+        CHECK(metal_aimd_ai_ceiling_calc(unbounded, 24 * GiB, true) == SIZE_MAX);
+        MetalAimdEnvelope degen = env_m3;
+        degen.safe_floor_bytes = env_m3.calm_cap_bytes + size_t(512) * MiB;
+        CHECK(metal_aimd_ai_ceiling_calc(degen, 24 * GiB, true) == env_m3.calm_cap_bytes);
+    }
+
+    const uint64_t kRam24 = 24 * GiB;
+    const uint64_t kWrecM3 = uint64_t(18186) * MiB;
+    const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(kRam24, kWrecM3);
+    const size_t kStart24 = env24.start_cap_bytes;       // 14,090 MiB
+    const size_t kActiveCeil24 = size_t(14602) * MiB;    // 14,090 + 512 MiB
+    const uint64_t kBaseNeed512 = uint64_t(env24.host_reserve_bytes) + uint64_t(env24.ai_step_bytes);
+    const uint64_t kPromptNeed512 = kBaseNeed512 + kMetal24GbAiPromptMarginBytes;
+
+    // 3. unwired_idle=true blocks blind climbing at >= start_cap ("aimd-calm-capped"), while allowing
+    //    post-MD recovery from < start_cap up to start_cap WITHOUT requiring the extra 1024 MiB prompt margin.
+    {
+        MetalAimdState st{true, kStart24, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        MetalAimdStepInput sin{};
+        sin.env = env24;
+        sin.signal = MetalAimdSignal::Calm;
+        sin.eff_proc_fp = kStart24;
+        sin.avail_aimd_bytes = 10 * GiB;
+        sin.eff_file_backed_bytes = 10 * GiB;
+        sin.unwired_idle = true;
+        sin.total_ram_bytes = kRam24;
+        sin.sample_spacing_ms = 5000;
+        sin.now_ms = 10000;
+        const auto r_block = metal_aimd_step_calc(st, sin);
+        CHECK(!r_block.cap_changed && st.cap_bytes == kStart24 && std::strcmp(r_block.reason, "aimd-calm-capped") == 0);
+
+        // Simulate ram_hog MD dropping cap below start_cap, then recovering while unwired_idle with exact base need.
+        st.cap_bytes = kStart24 - size_t(1024) * MiB;
+        st.ssthresh_bytes = kStart24;
+        st.idle_ai_pending = false;
+        sin.eff_proc_fp = st.cap_bytes;
+        sin.avail_aimd_bytes = kBaseNeed512;
+        sin.eff_file_backed_bytes = kBaseNeed512;
+        sin.now_ms = 20000;
+        CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+        sin.now_ms = 25000;
+        const auto r_rec1 = metal_aimd_step_calc(st, sin);
+        CHECK(r_rec1.cap_increased && std::strcmp(r_rec1.reason, "aimd-ai") == 0);
+        CHECK(st.cap_bytes == kStart24 - size_t(512) * MiB && st.idle_ai_pending);
+
+        // Recovery near start_cap clamps strictly at start_cap (never exceeds start_cap while unwired_idle).
+        st.cap_bytes = kStart24 - size_t(200) * MiB;
+        st.idle_ai_pending = false;
+        sin.eff_proc_fp = st.cap_bytes;
+        sin.now_ms = 35000;
+        CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+        sin.now_ms = 40000;
+        const auto r_rec2 = metal_aimd_step_calc(st, sin);
+        CHECK(r_rec2.cap_increased && st.cap_bytes == kStart24 && std::strcmp(r_rec2.reason, "aimd-ai") == 0);
+        st.idle_ai_pending = false;
+        sin.now_ms = 50000;
+        const auto r_cap = metal_aimd_step_calc(st, sin);
+        CHECK(!r_cap.cap_changed && st.cap_bytes == kStart24 && std::strcmp(r_cap.reason, "aimd-calm-capped") == 0);
+    }
+
+    // 4. Active (!unwired_idle) at start_cap requires host_reserve + step + 1024 MiB to climb 1 step to 14,602 MiB,
+    //    never climbs to 15,114 MiB, and holds 14,602 MiB cleanly without shrinking on switching to unwired_idle.
+    {
+        MetalAimdState st{true, kStart24, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        MetalAimdStepInput sin{};
+        sin.env = env24;
+        sin.signal = MetalAimdSignal::Calm;
+        sin.eff_proc_fp = kStart24;
+        sin.unwired_idle = false;
+        sin.total_ram_bytes = kRam24;
+        sin.sample_spacing_ms = 5000;
+
+        // avail == need - 1 -> rejected with "aimd-low-headroom".
+        sin.avail_aimd_bytes = kPromptNeed512 - 1;
+        sin.now_ms = 10000;
+        const auto r_low = metal_aimd_step_calc(st, sin);
+        CHECK(!r_low.cap_changed && st.cap_bytes == kStart24 && std::strcmp(r_low.reason, "aimd-low-headroom") == 0);
+
+        // avail == need -> 2 spaced Calm samples climb 1 step to 14,602 MiB.
+        sin.avail_aimd_bytes = kPromptNeed512;
+        sin.now_ms = 15000;
+        CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+        sin.now_ms = 20000;
+        const auto r_ai = metal_aimd_step_calc(st, sin);
+        CHECK(r_ai.cap_increased && st.cap_bytes == kActiveCeil24 && std::strcmp(r_ai.reason, "aimd-ai") == 0);
+
+        // Even with 10 GiB free, active AI stays strictly capped at 14,602 MiB (never climbs to 15,114 MiB).
+        sin.eff_proc_fp = kActiveCeil24;
+        sin.avail_aimd_bytes = 10 * GiB;
+        sin.now_ms = 30000;
+        const auto r_stop = metal_aimd_step_calc(st, sin);
+        CHECK(!r_stop.cap_changed && st.cap_bytes == kActiveCeil24 &&
+              std::strcmp(r_stop.reason, "aimd-calm-capped") == 0);
+
+        // 5. Switching to unwired_idle=true after active climb to 14,602 MiB holds 14,602 MiB with zero shrink/drop.
+        sin.unwired_idle = true;
+        sin.eff_file_backed_bytes = 10 * GiB;
+        sin.now_ms = 40000;
+        const auto r_idle_hold = metal_aimd_step_calc(st, sin);
+        CHECK(!r_idle_hold.cap_changed && !r_idle_hold.cap_decreased && st.cap_bytes == kActiveCeil24 &&
+              std::strcmp(r_idle_hold.reason, "aimd-calm-capped") == 0);
+    }
+
+    // 6. Post-MD reprobe branch (below_ssthresh == false, step=256 MiB, req_samples=4) obeys ai_ceiling & prompt_margin.
+    {
+        constexpr size_t kReprobeStep = size_t(256) << 20;
+        const uint64_t kReprobeNeed =
+            uint64_t(env24.host_reserve_bytes) + uint64_t(kReprobeStep) + kMetal24GbAiPromptMarginBytes;
+        MetalAimdState st{true, kStart24, kStart24, 0, UINT64_MAX, /*backoff_until_ms=*/20000, 1, 10000};
+        MetalAimdStepInput sin{};
+        sin.env = env24;
+        sin.signal = MetalAimdSignal::Calm;
+        sin.eff_proc_fp = kStart24;
+        sin.total_ram_bytes = kRam24;
+        sin.sample_spacing_ms = 5000;
+
+        // unwired_idle blocks reprobe at start_cap immediately.
+        sin.unwired_idle = true;
+        sin.avail_aimd_bytes = 10 * GiB;
+        sin.eff_file_backed_bytes = 10 * GiB;
+        sin.now_ms = 100000;
+        CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-capped") == 0 && st.cap_bytes == kStart24);
+
+        // Active reprobe enforces +1024 MiB prompt margin (need - 1 rejected; need succeeds after 4 Calm samples).
+        sin.unwired_idle = false;
+        sin.avail_aimd_bytes = kReprobeNeed - 1;
+        sin.now_ms = 105000;
+        CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-low-headroom") == 0 && st.cap_bytes == kStart24);
+
+        sin.avail_aimd_bytes = kReprobeNeed;
+        for (int k = 0; k < 3; ++k) {
+            sin.now_ms = 110000 + uint64_t(k) * 5000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+        }
+        sin.now_ms = 125000;
+        const auto rp1 = metal_aimd_step_calc(st, sin);
+        CHECK(rp1.cap_increased && std::strcmp(rp1.reason, "aimd-reprobe") == 0 &&
+              st.cap_bytes == kStart24 + kReprobeStep);
+
+        // Second reprobe reaches exact kActiveCeil24 (14,602 MiB), then caps strictly at kActiveCeil24.
+        for (int k = 0; k < 3; ++k) {
+            sin.now_ms = 130000 + uint64_t(k) * 5000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+        }
+        sin.now_ms = 145000;
+        const auto rp2 = metal_aimd_step_calc(st, sin);
+        CHECK(rp2.cap_increased && std::strcmp(rp2.reason, "aimd-reprobe") == 0 && st.cap_bytes == kActiveCeil24);
+        sin.now_ms = 155000;
+        const auto rp_cap = metal_aimd_step_calc(st, sin);
+        CHECK(!rp_cap.cap_changed && st.cap_bytes == kActiveCeil24 &&
+              std::strcmp(rp_cap.reason, "aimd-calm-capped") == 0);
+    }
+
+    // 7. End-to-end metal_evaluate_aimd_mind_calc() replay: 4K R1 -> 10s+ unwired_idle (repeated 5s Calm polls)
+    //    -> active climb -> unwired_idle hold; envelope & KV admission remain 100% unchanged.
+    {
+        MetalAimdState st{true, kStart24, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        const size_t non_cache = size_t(4500) * MiB;
+        size_t held = kStart24 - non_cache - size_t(256) * MiB;
+
+        auto make_mind = [&](uint64_t now_ms, const MetalVmSample& vm, uint64_t fb_bytes, bool was_idle) {
+            MetalAimdMindInput in{};
+            in.env = env24;
+            in.free_vram_bytes = size_t(kWrecM3) - (non_cache + held);
+            in.reserve_bytes = size_t(256) * MiB;
+            in.total_ram_bytes = kRam24;
+            in.rec_wset_bytes = kWrecM3;
+            in.vm = vm;
+            in.file_backed_avail_bytes = fb_bytes;
+            in.prev_swapout_bytes = vm.swapout_bytes;
+            in.swapout_window_base_bytes = vm.swapout_bytes;
+            in.prev_swap_used_bytes = vm.swap_used_bytes;
+            in.swap_used_window_base_bytes = vm.swap_used_bytes;
+            in.swapout_win_start_ms = now_ms - 5000;
+            in.prev_comp_ops_bytes = vm.compressions_bytes;
+            in.prev_decomp_ops_bytes = vm.decompressions_bytes;
+            in.prev_comp_pool_bytes = vm.compressor_bytes;
+            in.held_cache_bytes = held;
+            in.metal_allocated_bytes = non_cache + held;
+            in.allow_grow = true;
+            in.mid_gen = false;
+            in.now_ms = now_ms;
+            in.rate_anchor_ms = now_ms - 5000;
+            in.sample_spacing_ms = 5000;
+            in.was_unwired_idle = was_idle;
+            return in;
+        };
+
+        // 4 consecutive 5s unwired-idle Calm polls (eff_wired 2500M < metal_allocated 13834M, projected_wc < 76%):
+        // every poll classifies Calm ("idle-calm") with unwired_idle=true, and cap stays locked at 14,090M!
+        MetalVmSample idle_vm{2500 * MiB, 1000 * MiB, 9000 * MiB, 0, true,
+                              kMetalVmPressureNormal, 0, uint64_t(non_cache + held), true, 0, 0};
+        for (int i = 0; i < 4; ++i) {
+            const auto r = metal_evaluate_aimd_mind_calc(
+                st, make_mind(10000 + uint64_t(i) * 5000, idle_vm, 8000 * MiB, i > 0));
+            CHECK(r.signal == MetalAimdSignal::Calm && r.telemetry.unwired_idle);
+            CHECK(r.stepped && !r.step.cap_changed && std::strcmp(r.step.reason, "aimd-calm-capped") == 0);
+            CHECK(r.action == MetalMindAction::None && st.cap_bytes == kStart24);
+        }
+
+        // Transition back to active (wired >= metal_allocated, abundant host RAM): 2 spaced Calm polls climb to 14,602M.
+        MetalVmSample active_vm = idle_vm;
+        active_vm.wired_bytes = uint64_t(non_cache + held) + 500 * MiB;
+        const auto a1 = metal_evaluate_aimd_mind_calc(st, make_mind(30000, active_vm, 7500 * MiB, /*was_idle=*/true));
+        CHECK(a1.signal == MetalAimdSignal::Calm && !a1.telemetry.unwired_idle);
+        CHECK(std::strcmp(a1.step.reason, "aimd-calm-confirm") == 0 && st.cap_bytes == kStart24);
+
+        const auto a2 = metal_evaluate_aimd_mind_calc(st, make_mind(35000, active_vm, 7500 * MiB, /*was_idle=*/false));
+        CHECK(a2.signal == MetalAimdSignal::Calm && a2.step.cap_increased &&
+              std::strcmp(a2.step.reason, "aimd-ai") == 0);
+        CHECK(st.cap_bytes == kActiveCeil24 && a2.action == MetalMindAction::Grow);
+        held = a2.target_bytes;
+
+        // Subsequent active poll stays capped at 14,602M; returning to unwired_idle keeps 14,602M without shrinking!
+        active_vm.wired_bytes = uint64_t(non_cache + held) + 500 * MiB;
+        active_vm.proc_phys_footprint_bytes = uint64_t(non_cache + held);
+        const auto a3 = metal_evaluate_aimd_mind_calc(st, make_mind(45000, active_vm, 7500 * MiB, false));
+        CHECK(std::strcmp(a3.step.reason, "aimd-calm-capped") == 0 && st.cap_bytes == kActiveCeil24 &&
+              a3.action == MetalMindAction::None);
+
+        idle_vm.proc_phys_footprint_bytes = uint64_t(non_cache + held);
+        const auto back_idle = metal_evaluate_aimd_mind_calc(st, make_mind(55000, idle_vm, 7500 * MiB, false));
+        CHECK(back_idle.telemetry.unwired_idle && std::strcmp(back_idle.step.reason, "aimd-calm-capped") == 0);
+        CHECK(st.cap_bytes == kActiveCeil24 && back_idle.action == MetalMindAction::None);
+
+        // Envelope & two-layer KV admission remain completely unaffected.
+        CHECK(metal_aimd_kv_admission_cap_calc(env24, st.cap_bytes, 0, /*held_cache=*/0) == env24.calm_cap_bytes);
+        CHECK(metal_aimd_kv_admission_cap_calc(env24, st.cap_bytes, 0, held) == st.cap_bytes);
+    }
+
+    // 8. P1 regression: st.cap_bytes in (start_cap - step, start_cap) must NEVER leap past start_cap
+    //    without prompt_need (base_need + 1024 MiB), for both AI and reprobe, while <=18G & >28G stay unchanged.
+    {
+        // (a) Active AI from dirty-desktop boot cap 13,969 MiB (< start_cap 14,090 MiB, gap 121 MiB < 512 MiB):
+        //     - avail = 3,600 MiB (>= base_need 3,584 MiB, < prompt_need 4,608 MiB) clamps smoothly at 14,090 MiB.
+        //     - avail = 4,608 MiB (== prompt_need) crosses start_cap in 1 step to 14,481 MiB, then caps at 14,602 MiB.
+        CHECK(kBaseNeed512 == uint64_t(3584) * MiB && kPromptNeed512 == uint64_t(4608) * MiB);
+        {
+            MetalAimdState st{true, size_t(13969) * MiB, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+            MetalAimdStepInput sin{};
+            sin.env = env24;
+            sin.signal = MetalAimdSignal::Calm;
+            sin.eff_proc_fp = st.cap_bytes;
+            sin.avail_aimd_bytes = uint64_t(3600) * MiB;
+            sin.unwired_idle = false;
+            sin.total_ram_bytes = kRam24;
+            sin.sample_spacing_ms = 5000;
+            sin.now_ms = 10000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+            sin.now_ms = 15000;
+            const auto r_clamp = metal_aimd_step_calc(st, sin);
+            CHECK(r_clamp.cap_increased && std::strcmp(r_clamp.reason, "aimd-ai") == 0);
+            CHECK(st.cap_bytes == kStart24); // 14,090 MiB, NOT 14,481 MiB!
+            // Next active Calm at 14,090 MiB with same 3,600 MiB is rejected by prompt margin.
+            sin.now_ms = 20000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-low-headroom") == 0 &&
+                  st.cap_bytes == kStart24);
+        }
+        {
+            MetalAimdState st{true, size_t(13969) * MiB, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+            MetalAimdStepInput sin{};
+            sin.env = env24;
+            sin.signal = MetalAimdSignal::Calm;
+            sin.eff_proc_fp = st.cap_bytes;
+            sin.avail_aimd_bytes = kPromptNeed512; // 4,608 MiB
+            sin.unwired_idle = false;
+            sin.total_ram_bytes = kRam24;
+            sin.sample_spacing_ms = 5000;
+            sin.now_ms = 10000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+            sin.now_ms = 15000;
+            const auto r_cross = metal_aimd_step_calc(st, sin);
+            CHECK(r_cross.cap_increased && std::strcmp(r_cross.reason, "aimd-ai") == 0);
+            CHECK(st.cap_bytes == size_t(14481) * MiB); // 13,969 + 512 MiB
+            sin.eff_proc_fp = st.cap_bytes;
+            sin.now_ms = 25000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+            sin.now_ms = 30000;
+            const auto r_top = metal_aimd_step_calc(st, sin);
+            CHECK(r_top.cap_increased && st.cap_bytes == kActiveCeil24 && std::strcmp(r_top.reason, "aimd-ai") == 0);
+            sin.now_ms = 40000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-capped") == 0 &&
+                  st.cap_bytes == kActiveCeil24);
+        }
+
+        // (b) Active reprobe (below_ssthresh == false, step=256 MiB, st.cap_bytes == start_cap - 100 MiB):
+        //     avail < prompt_need clamps cleanly at start_cap; avail >= prompt_need crosses to start_cap + 156 MiB.
+        {
+            constexpr size_t kReprobeStep = size_t(256) << 20;
+            const size_t kBelowStart = kStart24 - size_t(100) * MiB;
+            const uint64_t kReprobePromptNeed =
+                uint64_t(env24.host_reserve_bytes) + uint64_t(kReprobeStep) + kMetal24GbAiPromptMarginBytes;
+
+            // avail == prompt_need - 1 -> clamped at start_cap (14,090 MiB).
+            MetalAimdState st_lo{true, kBelowStart, kBelowStart, 0, UINT64_MAX, /*backoff_until_ms=*/20000, 1, 10000};
+            MetalAimdStepInput sin{};
+            sin.env = env24;
+            sin.signal = MetalAimdSignal::Calm;
+            sin.eff_proc_fp = kBelowStart;
+            sin.avail_aimd_bytes = kReprobePromptNeed - 1;
+            sin.unwired_idle = false;
+            sin.total_ram_bytes = kRam24;
+            sin.sample_spacing_ms = 5000;
+            for (int k = 0; k < 3; ++k) {
+                sin.now_ms = 100000 + uint64_t(k) * 5000;
+                CHECK(std::strcmp(metal_aimd_step_calc(st_lo, sin).reason, "aimd-calm-confirm") == 0);
+            }
+            sin.now_ms = 115000;
+            const auto r_lo = metal_aimd_step_calc(st_lo, sin);
+            CHECK(r_lo.cap_increased && std::strcmp(r_lo.reason, "aimd-reprobe") == 0 &&
+                  st_lo.cap_bytes == kStart24);
+
+            // avail == prompt_need -> crosses start_cap to min(kBelowStart + 256 MiB, ai_ceiling).
+            MetalAimdState st_hi{true, kBelowStart, kBelowStart, 0, UINT64_MAX, /*backoff_until_ms=*/20000, 1, 10000};
+            sin.avail_aimd_bytes = kReprobePromptNeed;
+            for (int k = 0; k < 3; ++k) {
+                sin.now_ms = 100000 + uint64_t(k) * 5000;
+                CHECK(std::strcmp(metal_aimd_step_calc(st_hi, sin).reason, "aimd-calm-confirm") == 0);
+            }
+            sin.now_ms = 115000;
+            const auto r_hi = metal_aimd_step_calc(st_hi, sin);
+            CHECK(r_hi.cap_increased && std::strcmp(r_hi.reason, "aimd-reprobe") == 0 &&
+                  st_hi.cap_bytes == std::min(kBelowStart + kReprobeStep, kActiveCeil24));
+        }
+
+        // (c) Outside (18, 28] GiB (<= 18 GiB and > 28 GiB): starting in (start_cap - step, start_cap)
+        //     with exact base_need (< base_need + 1024 MiB) still crosses start_cap with zero behavior change.
+        for (uint64_t ram : {16 * GiB, 18 * GiB, 32 * GiB}) {
+            const MetalAimdEnvelope env = metal_aimd_envelope_calc(ram, 0);
+            const size_t init_cap = env.start_cap_bytes - size_t(100) * MiB;
+            const uint64_t exact_base = uint64_t(env.host_reserve_bytes) + uint64_t(env.ai_step_bytes);
+            MetalAimdState st{true, init_cap, env.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+            MetalAimdStepInput sin{};
+            sin.env = env;
+            sin.signal = MetalAimdSignal::Calm;
+            sin.eff_proc_fp = init_cap;
+            sin.avail_aimd_bytes = exact_base;
+            sin.unwired_idle = false;
+            sin.total_ram_bytes = ram;
+            sin.sample_spacing_ms = 5000;
+            sin.now_ms = 10000;
+            CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+            sin.now_ms = 15000;
+            const auto r = metal_aimd_step_calc(st, sin);
+            CHECK(r.cap_increased && std::strcmp(r.reason, "aimd-ai") == 0);
+            CHECK(st.cap_bytes == std::min(env.calm_cap_bytes, init_cap + env.ai_step_bytes));
+            CHECK(st.cap_bytes > env.start_cap_bytes);
+        }
+    }
+
+    // 9. P2 regression: when raised iogpu.wired_limit_mb pushes start_cap > 60%(total_ram),
+    //    ai_ceiling(idle) == ai_ceiling(active) == 60%(total_ram) (strict lo <= idle <= active <= calm_cap monotonicity),
+    //    and unwired_idle climbing from below 60% never exceeds 60%(total_ram).
+    {
+        struct HighWrecCase {
+            uint64_t ram;
+            uint64_t rec_wset;
+        };
+        for (const HighWrecCase& c : {HighWrecCase{24 * GiB, 20 * GiB}, HighWrecCase{28 * GiB, 22 * GiB}}) {
+            const MetalAimdEnvelope env = metal_aimd_envelope_calc(c.ram, c.rec_wset);
+            const size_t pct60 = metal_clamp_u64_to_sz(metal_pct_u64(c.ram, kMetal24GbAiActiveCeilingPct));
+            CHECK(env.start_cap_bytes > pct60);
+            const size_t idle_ceil = metal_aimd_ai_ceiling_calc(env, c.ram, /*unwired_idle=*/true);
+            const size_t active_ceil = metal_aimd_ai_ceiling_calc(env, c.ram, /*unwired_idle=*/false);
+            CHECK(idle_ceil == pct60 && active_ceil == pct60);
+            CHECK(env.safe_floor_bytes <= idle_ceil && idle_ceil <= active_ceil && active_ceil <= env.calm_cap_bytes);
+        }
+
+        // 24 GiB, rec_wset = 20 GiB (start_cap = 15,360 MiB > 60% = 14,745.6 MiB):
+        // climbing from 14,500 MiB while unwired_idle must clamp strictly at 60%(24G), never past it.
+        const MetalAimdEnvelope env_24_20 = metal_aimd_envelope_calc(24 * GiB, 20 * GiB);
+        const size_t pct60_24 = metal_clamp_u64_to_sz(metal_pct_u64(24 * GiB, kMetal24GbAiActiveCeilingPct));
+        CHECK(env_24_20.start_cap_bytes == size_t(15360) * MiB && env_24_20.start_cap_bytes > pct60_24);
+
+        MetalAimdState st{true, size_t(14500) * MiB, env_24_20.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        MetalAimdStepInput sin{};
+        sin.env = env_24_20;
+        sin.signal = MetalAimdSignal::Calm;
+        sin.eff_proc_fp = st.cap_bytes;
+        sin.avail_aimd_bytes = 10 * GiB;
+        sin.eff_file_backed_bytes = 10 * GiB;
+        sin.unwired_idle = true;
+        sin.total_ram_bytes = 24 * GiB;
+        sin.sample_spacing_ms = 5000;
+        sin.now_ms = 10000;
+        CHECK(std::strcmp(metal_aimd_step_calc(st, sin).reason, "aimd-calm-confirm") == 0);
+        sin.now_ms = 15000;
+        const auto r_climb = metal_aimd_step_calc(st, sin);
+        CHECK(r_climb.cap_increased && std::strcmp(r_climb.reason, "aimd-ai") == 0);
+        CHECK(st.cap_bytes == pct60_24); // clamped strictly to 60%(24G), never 15,012 MiB!
+        st.idle_ai_pending = false;
+        sin.now_ms = 25000;
+        const auto r_cap = metal_aimd_step_calc(st, sin);
+        CHECK(!r_cap.cap_changed && st.cap_bytes == pct60_24 && std::strcmp(r_cap.reason, "aimd-calm-capped") == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4344,6 +5339,10 @@ int main() {
     test_aimd_double_external_hog_md_recovery_and_circuit_breaker();
     test_aimd_flat_prefill_effective_cap();
     test_auto_pool_plan_and_planned_pool_bytes();
+    test_aimd_predict_partial_cache_pending_and_cap_room();
+    test_aimd_effective_cap_ram_tier_matrix();
+    test_aimd_consecutive_prompt_shrink_pending_free_reconciliation();
+    test_aimd_24gb_ai_ceiling_and_unwired_idle_guard();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
