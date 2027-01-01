@@ -284,7 +284,9 @@ For browser tool calls without modifying `server.py`, run the standalone stdlib-
 
 ---
 
-## 5. Measured Apple Silicon Performance & Limits
+## 5. Measured Performance & Limits
+
+### Apple Silicon (Metal)
 
 All numbers below were measured directly on Apple Silicon hardware with MiniCPM-o 5.5 (`strata-poly` + `strata-vision` + `strata-omni` Metal):
 
@@ -298,14 +300,27 @@ All numbers below were measured directly on Apple Silicon hardware with MiniCPM-
 | **Apple M4 (16 GB)** | `mix_q3gud_im` | 20-unit audio-only (shared host) | **P50 = 490.9 ms** |
 | **Apple M4 (16 GB)** | `mix_q3gud_im` | 60-unit 1 fps omni (shared host) | **P50 = 663.0 ms** |
 
+### NVIDIA GPUs (CUDA)
+
+All rows below were measured end-to-end over `/v1/realtime` with MiniCPM-o 5.5 (`strata-poly` + `strata-vision` + `strata-omni` CUDA, `--max-context 16384`), streaming 16 kHz audio + 1 fps JPEG input and 24 kHz PCM16 speech output.
+Warm TTFA is the multi-turn median time from `unit.commit` to the first 24 kHz audio chunk; soak `P50`/`P95` values exclude cold unit 0 (warm units 1..N-1). Every GPU tier also passed OpenAI Realtime protocol verification (`completed` status, accurate OCR, and clean speech output with RMS `0.06–0.09`).
+
+| Hardware | Quant & Flags | Workload | Measured Result |
+| --- | --- | --- | --- |
+| **RTX 4090 D (24 GB, Linux, CUDA)** | `Q4_K_M` (`--vram-reserve-mib 4096`) | Warm TTFA (default / early burst `ttfa_first_tokens=4`, `ttfa_burst_audio_toks=28`) | **`443.1 ms`** (default, uncached vision; `e2e_rtf = 0.68`, `0 ms` underrun) / **`266.0 ms`** (`ttfa_first_tokens=4`, `ttfa_burst_audio_toks=28`, cached vision; `0 ms` underrun) |
+| **RTX 4090 D (24 GB, Linux, CUDA)** | `Q4_K_M` (`--vram-reserve-mib 4096`) | 20-unit 1 fps omni (`vision_dedup=true` / uncached standard-res JPEG), 5-unit 1 fps omni (uncached high-res PNG), 20-unit audio-only & barge-in | 20-unit omni **P50 = `82.1 ms`** (`vision_dedup=true`) / **`176.4 ms`** (uncached standard-res JPEG); 5-unit omni **P50 = `240.8 ms`** (uncached high-res PNG); 20-unit audio-only **P50 = `136.9 ms`**; barge-in ack **`23.7 ms`** (`0` stale audio/codes); peak VRAM **`23.0–23.1 GiB`** (`23,533–23,609 MiB`), RSS `6.6–8.3 GiB` |
+| **RTX 4060 Ti (16 GB, Windows 11 WDDM, CUDA 13.5, shared desktop: 3,634 MiB used / 12,474 MiB free VRAM, 8.3 GiB free RAM)** | `mix_q3gud_im` (`--kv q8_0 --vram-reserve-mib 8000`) | 20-unit 1 fps omni (`vision_dedup=true` / uncached standard-res JPEG), 20-unit audio-only & Warm TTFA | **`vision_dedup=true` P50 = `453.0 ms`** (P95 `560.1 ms`); audio-only **P50 = `531.0 ms`**; uncached **P50 = `1,453.0 ms`**; Warm TTFA **`1,672 ms`** (`1,422–2,906 ms`, `e2e_rtf = 0.78`); `strata-omni` Token2Wav 28-code `96.8 ms` (**RTF = `0.076`**); barge-in `restored=true` (`0` stale audio/codes); peak VRAM **`14.2–14.3 GiB`** (`14,531–14,647 MiB`; `~10.6–10.8 GiB` above desktop baseline) |
+| **RTX 5060 Laptop (8 GB, Windows 11 WDDM, CUDA 13.5, 32 GB RAM)** | `mix_q3gud_im` (`--kv q8_0 --vram-reserve-mib 3800`) | Warm TTFA (default / `ttfa_first_tokens=4`, `ttfa_burst_audio_toks=28`), 20-unit 1 fps omni (`vision_dedup=true` / uncached), 20-unit audio-only & barge-in | Warm TTFA **`930.5 ms`** (`e2e_rtf = 0.44`, `0 ms` underrun) / **`763.8 ms`** (`0 ms` underrun); `vision_dedup=true` **P50 = `193.4 ms`**, uncached **P50 = `476.5 ms`**, audio-only **P50 = `186.4 ms`**; barge-in ack **`86.9 ms`** (`0` stale audio/codes); peak VRAM **`6.2 GiB`** (`6,382 MiB / 8,151 MiB` during Warm TTFA, `0` OOM), RSS `14.2–14.8 GiB` |
+
+**Host RAM headroom on 8–16 GB GPUs:** When uncached MoE experts fit in free system RAM (such as a dedicated 32 GB RAM host with an RTX 5060 Laptop 8 GB), **prompt/context prefill** stays fast (`~311 ms`). On a shared desktop with `<10 GiB` of free host RAM (the RTX 4060 Ti row above), Windows RAM trimming slows uncached prefill (`~1,086 ms`), even though `strata-omni` itself runs at `~21–25 ms` for audio encoding and `RTF = 0.076` for Token2Wav.
+
 ### Current Limits
 
 - **One active duplex session per server process:** A live `/v1/realtime` session claims the engine lease. A second WebSocket connection receives an `error` (`code: "session_busy"`) and closes with `1013`, and concurrent HTTP inference/control routes return HTTP `503` until the duplex session closes.
-- **Hardware acceleration:** `strata-omni` (Audio Encoder, TTS LM, and Token2Wav) accelerates on both **Apple Silicon Metal** and **NVIDIA CUDA** (Windows & Linux), with CPU fallback on other platforms (AMD / Intel / CPU-only). Official `v0.2.20-poly.20` NVIDIA CUDA acceptance results (with `#1767` single-process + FP16 KV/Conformer slimming):
+- **Hardware acceleration:** `strata-omni` (Audio Encoder, TTS LM, and Token2Wav) accelerates on both **Apple Silicon Metal** and **NVIDIA CUDA** (Windows & Linux; see the [NVIDIA GPUs (CUDA)](#nvidia-gpus-cuda) table above), with CPU fallback on other platforms. Performance on AMD (ROCm/HIP) and Intel (SYCL) GPUs has not been measured for `/v1/realtime` yet. Official `v0.2.20-poly.20` NVIDIA CUDA acceptance results (with `#1767` single-process + FP16 KV/Conformer slimming):
   - **RTX 5060 Laptop (8 GB, Windows 11, `mix_q3gud_im` + Vision + `strata-omni.exe` all at once):** `6.29 GiB` peak total VRAM (`1.6 GiB` free), `828 ms` first audio (min `765 ms`), `2.27×` real-time throughput, `63 ms` barge-in, `0 ms` underrun, `0` OOM; standalone `strata-omni` `1,870 MiB` ready / `1,926 MiB` peak, Token2Wav `15.5×` real-time (`RTF 0.0646`; `#1767` `0.0629`).
   - **RTX 4060 Ti (16 GB, Windows 11, `mix_q3gud_im` + Vision + `strata-omni.exe`):** `12.8 GiB` peak total VRAM, `10/10` 1 fps omni + `10/10` audio soak, `0` stale barge-in, Token2Wav `20.7×` real-time (`RTF 0.0482`).
   - **RTX 4090 D (24 GB, Linux, `Q4_K_M` + Elastic Vision + `strata-omni`):** `22.8 GiB` LLM+Vis + `2.34 GiB` omni (`#1767` `2,190 MiB` ready / `2,270 MiB` peak), Token2Wav `28.8×` real-time (`145 ms` / `4.16 s` audio), warm `first_audio_ms` `433.4–443.1 ms` default / `266.0 ms` (`ttfa_first_tokens=4`), `0.0 ms` underrun.
   - **RTX PRO 6000 Blackwell (96 GB, Linux, `Q4_K_M` + Vision F16 + `strata-omni`):** `28.9 GiB` LLM+Vis + `2.49 GiB` omni (`#1767` `2,392 MiB` ready), Token2Wav `33.4×` real-time (`124 ms` / `4.16 s` audio).
-  - A dedicated multi-GPU NVIDIA CUDA benchmark table will be added in a follow-up update.
 - **Loopback default:** Without `--api-key`, the server accepts only local loopback and trusted desktop origins. Always set `--api-key` before binding to a LAN interface.
 - **No remote image fetches:** Vision frames on `/v1/realtime` must be inline base64, data URIs, or binary `0x02` JPEGs (`<= 4 MiB`).
