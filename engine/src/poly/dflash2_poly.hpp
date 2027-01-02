@@ -207,6 +207,24 @@ public:
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
 
+#if defined(STRATA_GPU_METAL)
+    /// Observe prompt tokens for dynamic 2-segment DFlash2 LM head slice tier selection.
+    void observe_prompt_tokens(int slot, const int32_t* tokens, int64_t n);
+    /// Observe a single generated/anchor token for dynamic 2-segment DFlash2 LM head slice tier escalation.
+    void observe_anchor_token(int slot, int32_t anchor);
+    /// Reset language-tier slice state for `slot` (or all slots when `slot < 0`) at true session boundaries.
+    void reset_slice_tier(int slot);
+    /// Transfer language-tier slice state from `from_slot` to `to_slot` (e.g., deferred co-read retargeting).
+    void copy_slot_slice_tier(int from_slot, int to_slot);
+    /// Diagnostics / unit tests: current raw language-tier state for `slot`.
+    uint8_t slot_slice_tier_for_test(int slot) const noexcept;
+#else
+    void observe_prompt_tokens(int, const int32_t*, int64_t) {}
+    void observe_anchor_token(int, int32_t) {}
+    void reset_slice_tier(int) {}
+    void copy_slot_slice_tier(int, int) {}
+#endif
+
     /// Ingest `n` context rows of concatenated tapped features (`taps_dev`: [n][n_taps * N] fp32 on device)
     /// for positions `[pos0, pos0 + n)`. Supports arbitrary `n` (batched in chunks of 64 during prefill).
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
@@ -237,9 +255,43 @@ public:
     /// Host-synchronize any in-flight commit_after() (no-op if idle).
     bool early_commit_sync(std::string& err);
 
+    /// Device metadata layout for GPU-staged solo Tree16 cross-queue pre-submit.
+    struct SoloMetaLayout {
+        int meta_half = 0;
+        int blk_off = 0;
+        int anc_off = 0;
+        int tok_off = 0;
+        int total_ints = 0;
+        int32_t epoch = 0;
+        int32_t mask_tok = 0;
+    };
+
 #if defined(STRATA_GPU_METAL)
     /// True when device-side token embedding (kDeviceBuf or kCallback) is bound so anchor can be read on GPU.
     bool has_device_embed() const;
+
+    /// Expose `d_meta` layout for GPU-staged solo Tree16 cross-queue pre-submit.
+    bool solo_meta_layout(SoloMetaLayout& out) const noexcept;
+
+    /// Pre-capture `fused_exec[n_ctx]` on idle drafter stream `cs` before target Verify begins.
+    bool prepare_solo_presubmit_graph(const float* taps_dev, int n_ctx, std::string& err);
+
+    /// Pure public Metal 4 cross-queue handoff: wait `ev_after` on `cs`, launch `fused_exec[n_ctx]`, and submit `cs`.
+    bool launch_solo_presubmit_after_event(void* ev_after, const float* taps_dev, int n_ctx, int64_t pos0,
+                                           std::string& err);
+
+    /// Synchronize the pre-submitted draft on `cs`, advance slot 0 metadata by `kept_n`, and read outputs.
+    bool finish_solo_presubmit(int64_t pos0, int kept_n, int32_t* drafts, float* probs, std::string& err);
+
+    /// Record that the in-flight pre-submitted draft wrote `kept_n` rows at `pos0` into slot 0 KV ring,
+    /// so even a subsequent `discard_solo_presubmit()` updates slot 0 CoW `high_pos` via `on_slot_write`.
+    void mark_solo_presubmit_committed(int64_t pos0, int kept_n) noexcept;
+
+    /// Synchronize and discard any in-flight pre-submitted draft (safe no-op when idle).
+    void discard_solo_presubmit() noexcept;
+
+    /// Unit-test accessor for slot 0 CoW `high_pos`.
+    int64_t solo_slot0_high_pos_for_test() const noexcept;
 
     /// Single-sync verify+draft on `target_stream` (STRATA_METAL_DF2_FUSE_NEXT=1): evaluates greedy accept
     /// from `d_picks` vs `d_win_tok` on GPU, commits accepted rows `[0..right]`, and drafts the next block.
@@ -251,6 +303,22 @@ public:
                           int32_t* anchor_out = nullptr);
 #else
     bool has_device_embed() const { return false; }
+    bool solo_meta_layout(SoloMetaLayout&) const noexcept { return false; }
+    bool prepare_solo_presubmit_graph(const float*, int, std::string& err) {
+        err = "dflash2_poly: solo presubmit not supported on this backend";
+        return false;
+    }
+    bool launch_solo_presubmit_after_event(void*, const float*, int, int64_t, std::string& err) {
+        err = "dflash2_poly: solo presubmit not supported on this backend";
+        return false;
+    }
+    bool finish_solo_presubmit(int64_t, int, int32_t*, float*, std::string& err) {
+        err = "dflash2_poly: solo presubmit not supported on this backend";
+        return false;
+    }
+    void mark_solo_presubmit_committed(int64_t, int) noexcept {}
+    void discard_solo_presubmit() noexcept {}
+    int64_t solo_slot0_high_pos_for_test() const noexcept { return 0; }
     bool draft_fused_after_window(const float*, int, const void*, const int32_t*, int64_t, void*, std::string& err) {
         err = "dflash2_poly: fused draft not implemented on this backend";
         return false;
@@ -562,7 +630,7 @@ public:
 #else
     bool draft_launch_mega(void*, std::string&) { return false; }
     void draft_discard_inflight() {}
-    int32_t* device_meta() const { return nullptr; }
+    int32_t* device_meta() const;
     int32_t epoch_value() const { return 0; }
     bool uses_device_embed() const { return false; }
 #endif

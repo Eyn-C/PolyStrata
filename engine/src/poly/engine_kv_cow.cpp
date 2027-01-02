@@ -2048,6 +2048,7 @@ void Engine::abandon_pending() {
     step_win_ro_verify_ = false;
     step_win_ro_verify_tree_ = false;
     step_win_ro_verify_tree16_ = false;
+    step_win_ro_verify_tree16_linear_ = false;
     step_trees_.clear();
     step_trees16_.clear();
     step_batch_seqs_.clear();
@@ -2087,6 +2088,7 @@ void Engine::copy_seq(int from, int to, int64_t max_rows) {
     if (win_ > 0) throw std::logic_error("copy_seq: a window's tokens are not kept yet");
     PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_ && from != to);
     if (from != to) {
+        discard_solo_tree16_presubmit();
         full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
         st_host_srcs_idle_ = false;
@@ -2363,6 +2365,7 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     }
     PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
 
+    discard_solo_tree16_presubmit();
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;

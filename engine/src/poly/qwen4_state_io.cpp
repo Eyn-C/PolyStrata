@@ -1600,10 +1600,14 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
-            // restore_extra_only() already reset bound_'s slot and batch state.
+            // restore_extra_only() already reset bound_'s slot and batch state; cold restore resets slice tier.
+            if (bound_ >= 0 && bound_ < (int) df2_seqs_.size()) {
+                df2_->reset_slice_tier(bound_);
+            }
         } else if (df2_multi_on_) {
             if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
                 df2_->reset_slot(bound_);
+                df2_->reset_slice_tier(bound_);
                 df2_slots_[(size_t) bound_] = Df2SlotState{};
                 if (df2_landing_owner_ == bound_) df2_landing_owner_ = -1;
             }
@@ -1616,6 +1620,9 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
             // restore_extra_only() already reset only bound_'s slot ring and owner state.
         } else {
             df2_->reset();
+#if defined(STRATA_GPU_METAL)
+            df2_->reset_slice_tier(-1);
+#endif
             df2_pending_pos0_ = 0;
             df2_pending_n_ = 0;
             df2_early_pos0_ = 0;
@@ -5515,6 +5522,27 @@ void Qwen4::gr_up_gate_mean_fallback(const GrWeights& w, void* lo_xq_buf, float*
         q4_gr_gate_mean_quant(gr_xn_ + (size_t) off * (size_t) hc_dim_, gr_gate_,
                               out_mixed + (size_t) off * (size_t) n_embd_, out_xq_c, n_embd_, hc_, chunk, st_);
     }
+}
+
+void Qwen4::co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) {
+#if defined(STRATA_GPU_METAL)
+    if (!df2_) return;
+    const bool multi = metal_win_batch_df2_active() || df2_multi_on_;
+    if (tokens && n > 0) df2_->observe_prompt_tokens(multi ? lead_seq : 0, tokens, n);
+    if (co && n_co > 0) {
+        for (int j = 0; j < n_co; ++j) {
+            if (co[j].tokens && co[j].n > 0) {
+                df2_->observe_prompt_tokens(multi ? co[j].seq : 0, co[j].tokens, co[j].n);
+            }
+        }
+    }
+#else
+    (void) lead_seq;
+    (void) tokens;
+    (void) n;
+    (void) co;
+    (void) n_co;
+#endif
 }
 
 }  // namespace strata::poly

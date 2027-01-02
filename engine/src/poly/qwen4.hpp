@@ -58,6 +58,12 @@
 
 namespace strata::poly {
 
+#if defined(STRATA_GPU_METAL)
+namespace metal_detail {
+struct QsaA10SeqsGroupDesc;
+}  // namespace metal_detail
+#endif
+
 struct QsaSegSlot;
 
 class Qwen4 final : public Engine {
@@ -154,8 +160,8 @@ protected:
     bool is_dmtp_active() const override { return next_ ? next_->is_dmtp_active() : (dmtp_ != nullptr); }
 #if !defined(STRATA_GPU_METAL)
     void finish_fused_draft() override;
-    void clear_fused_draft() override;
 #endif
+    void clear_fused_draft() override;
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
@@ -169,6 +175,10 @@ protected:
     void prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) override;
     void prepare_batch_tree16(const int* seqs, const PolyTreeSpec16* trees, int n) override;
     void fill_batch_kv_at(const long long* kv_at_host, int total_rows) override;
+    bool try_prepare_metal_tree16_indirect_step(const int* seqs, const int64_t* pos0, const int* counts,
+                                                const PolyTreeSpec16* trees16, int n, int R,
+                                                bool step_gpu_embed, std::vector<int>& out_wkey) override;
+    void clear_metal_tree16_indirect_step() noexcept override;
     void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
                                const int64_t* pos0, const int* kept, int n,
                                const PolyCommitPath* paths = nullptr) override;
@@ -218,6 +228,17 @@ protected:
     bool build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
                                     uint64_t counter, SoloResidualTree16Result& out) const override;
 #endif
+    bool can_arm_solo_tree16_presubmit() const override;
+    bool arm_solo_tree16_presubmit(const SoloTree16PresubmitInput& in) override;
+    bool consume_solo_tree16_presubmit(SoloTree16PresubmitResult& out) override;
+    void finalize_solo_tree16_presubmit_keep(int kept_n, const PolyCommitPath& path, bool ending_request) override;
+    bool finish_solo_tree16_presubmit_draft() override;
+    bool has_solo_tree16_presubmit_draft(int32_t anchor) const override;
+    void discard_solo_tree16_presubmit() noexcept override;
+    bool has_armed_solo_tree16_presubmit() const override;
+    bool launch_armed_solo_tree16_presubmit(const int32_t* tokens, int t, bool picks, bool use_topk) override;
+    void clear_armed_solo_tree16_presubmit() noexcept override;
+    void sync_solo_tree16_keep_if_inflight() noexcept override;
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
@@ -405,6 +426,7 @@ protected:
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
+    void co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) override;
     void on_lend_give() noexcept override { invalidate_qsa_gather_epoch(); }
     void on_copy_seq(int from, int to) override;
     void on_copy_seq_many(int from, const std::vector<int>& dsts) override;
@@ -1797,6 +1819,35 @@ private:
     static bool pack_qsa_par_enabled() noexcept;
     static bool batch_df2_enabled() noexcept;
     static bool df2_batch_early_commit_enabled() noexcept;
+    struct SoloTree16PresubmitState {
+        void* d_req[2] = {};
+        void* d_out[2] = {};
+        void* ev_keep_done[2] = {};
+        bool slot_inflight[2] = {};
+        uint64_t gen = 0;
+        bool armed = false;
+        int armed_slot = 0;
+        int armed_t = 0;
+        int armed_n_ctx = 0;
+        int armed_mode = 0;
+        int64_t armed_pos0 = 0;
+        bool launched = false;
+        int launched_slot = 0;
+        int launched_t = 0;
+        int launched_mode = 0;
+        int64_t launched_pos0 = 0;
+        bool draft_launched = false;
+        bool draft_ready = false;
+        int64_t draft_pos0 = 0;
+        int draft_kept_n = 0;
+        int32_t draft_anchor = 0;
+    } solo_t16_ps_{};
+    void free_solo_tree16_presubmit_resources() noexcept;
+    void free_metal_tree16_indirect_resources() noexcept;
+    void store_metal_tree16_indirect_kv_seqs(const Q4MetalKvSeqs& kv_seqs, const long long* at_ptr,
+                                             int blk_off, int n_blk, size_t kv);
+    const metal_detail::QsaA10SeqsGroupDesc* metal_tree16_indirect_qsa_groups(
+        const CacheSlot& S, int* out_n_groups) const noexcept;
     static bool batch_mini_tree_enabled() noexcept;
     static int batch_mini_tree_m_env() noexcept;
     static int batch_tree16_m_env() noexcept;
@@ -2034,6 +2085,12 @@ private:
     PolyTreeSpec16* d_tree16_ = nullptr;
     PolyTreeSpec16* h_tree16_pin_ = nullptr;
     long long* d_tree_at_ = nullptr;
+    static constexpr int kMetalTree16MaxIndirectGroups = 32;
+    MetalStepTree16SegMeta* d_metal_tree16_seg_meta_ = nullptr;
+    metal_detail::QsaA10SeqsGroupDesc* d_metal_tree16_qsa_groups_ = nullptr;
+    int metal_tree16_qsa_groups_layers_ = 0;
+    bool metal_tree16_indirect_step_active_ = false;
+    int metal_tree16_indirect_n_groups_cap_ = 0;
     void stash_tree16_idx_kraw(const Block& B, const CacheSlot& S, bool use_qsa, int64_t pos, int64_t first,
                                int n, const long long* at);
 #endif

@@ -107,6 +107,8 @@ struct ColdLutLayer;
 struct PoolClassPlan;
 struct Df2BatchSelectorView;
 struct SoloResidualTree16Result;
+struct SoloTree16PresubmitInput;
+struct SoloTree16PresubmitResult;
 enum class LinuxNumaReason : int;
 
 /// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
@@ -561,7 +563,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 75;
+constexpr uint32_t kPolyEngineAbiRev = 76;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1238,6 +1240,17 @@ public:
     }
     /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
     void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
+    /// Solo Tree16 pure public Metal 4 cross-queue pre-submit hooks (no-op / false on non-Metal or non-Qwen4).
+    virtual bool can_arm_solo_tree16_presubmit() const { return false; }
+    virtual bool arm_solo_tree16_presubmit(const SoloTree16PresubmitInput&) { return false; }
+    virtual bool consume_solo_tree16_presubmit(SoloTree16PresubmitResult&) { return false; }
+    virtual void finalize_solo_tree16_presubmit_keep(int, const PolyCommitPath&, bool) {}
+    virtual bool finish_solo_tree16_presubmit_draft() { return false; }
+    virtual bool has_solo_tree16_presubmit_draft(int32_t anchor) const {
+        (void) anchor;
+        return false;
+    }
+    virtual void discard_solo_tree16_presubmit() noexcept {}
     int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }
     int32_t block_token(int i) const { return next_ ? next_->block_token(i) : h_block_[i].token; }
     float block_prob(int i) const { return next_ ? next_->block_prob(i) : h_block_[i].prob; }
@@ -2060,6 +2073,14 @@ protected:
     /// A read's tokens, all of them, before its first call (read(), one sequence at pos_): an architecture may start
     /// fetching what the calls will need of them.
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// A co-read batch's tokens (lead + co[0..n_co-1]) before its first call when n_co > 0.
+    virtual void co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) {
+        (void) lead_seq;
+        (void) tokens;
+        (void) n;
+        (void) co;
+        (void) n_co;
+    }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
     /// Optional batched hook called once by copy_seq_many() Pass 3 for all `dsts` when STRATA_METAL_COPY_SEQ_DF2_BATCH=1.
@@ -2781,6 +2802,23 @@ protected:
         (void) kv_at_host;
         (void) total_rows;
     }
+    /// Optional Metal 4 Tree16 zero-rebuild indirect step preparation: populates UMA segment/group metadata
+    /// and canonical `out_wkey` (independent of per-sequence `counts[i]` and `max_branch_slot`).
+    /// Returns false to stay on the baseline static-shape graph path.
+    virtual bool try_prepare_metal_tree16_indirect_step(const int* seqs, const int64_t* pos0, const int* counts,
+                                                        const PolyTreeSpec16* trees16, int n, int R,
+                                                        bool step_gpu_embed, std::vector<int>& out_wkey) {
+        (void) seqs;
+        (void) pos0;
+        (void) counts;
+        (void) trees16;
+        (void) n;
+        (void) R;
+        (void) step_gpu_embed;
+        (void) out_wkey;
+        return false;
+    }
+    virtual void clear_metal_tree16_indirect_step() noexcept {}
     /// Single-launch copy-on-commit of GDN/PLE states for all sequences verified by the pending step_windows().
     virtual void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
                                        const int64_t* pos0, const int* kept, int n,
@@ -2808,6 +2846,10 @@ protected:
         (void) n;
         (void) path;
     }
+    virtual bool has_armed_solo_tree16_presubmit() const { return false; }
+    virtual bool launch_armed_solo_tree16_presubmit(const int32_t*, int, bool, bool) { return false; }
+    virtual void clear_armed_solo_tree16_presubmit() noexcept {}
+    virtual void sync_solo_tree16_keep_if_inflight() noexcept {}
     virtual bool ro_verify_seqs_active(int total_rows) const {
         (void) total_rows;
         return false;
@@ -4405,6 +4447,7 @@ protected:
     bool step_win_ro_verify_ = false;   ///< pending step_windows() used ro_step_verify_ and awaits keep_step()
     bool step_win_ro_verify_tree_ = false; ///< pending step_windows() used mini-trees and awaits keep_step(kept, paths)
     bool step_win_ro_verify_tree16_ = false; ///< pending step_windows() used PolyTreeSpec16 trees and awaits keep_step(kept, paths)
+    bool step_win_ro_verify_tree16_linear_ = false; ///< pending linear step_windows() ran via Metal indirect Tree16 path (QSA indexer stashed in qsa_ro_kraw_), so keep_step(kept, nullptr) commits via identity PolyCommitPath to commit_ro_step_verify() while passing nullptr to on_keep_step()
     std::vector<PolyTreeSpec> step_trees_; ///< pending mini-trees for keep_step() commit validation
     std::vector<PolyTreeSpec16> step_trees16_; ///< pending PolyTreeSpec16 trees for keep_step() commit validation
     bool last_step_recorded_ = false;   ///< most recent step_windows() recorded a new graph
