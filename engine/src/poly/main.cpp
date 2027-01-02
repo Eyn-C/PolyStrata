@@ -3301,7 +3301,7 @@ struct Session {
 // the others a token each at a time (Engine::step()).  Its prompt is read in sequence 0, which the conversation
 // cache knows, and copied over.
 struct Slot {
-    bool active = false, stop = false;
+    bool active = false, stop = false, ul_wave_staged = false;
     int seq = -1;                   // physical engine sequence index (-1: unbound; legacy mode uses b + 1)
     int32_t next = 0;               // picked and not fed yet
     long long produced = 0, max_new = 0;
@@ -4302,6 +4302,7 @@ int serve(Session& ss) {
     }
     if (const std::string arch = engine.model_arch(); !arch.empty()) std::printf(" arch=%s", arch.c_str());
     if (bco_cold_prefix_split_enabled()) std::printf(" bco_cold_prefix_split=1");
+    if (strata::poly::ul_wave_enabled(ss.prefill_slice.ul_drain_config(), slots.size())) std::printf(" ul_wave=1");
 #if defined(STRATA_GPU_METAL)
     strata::poly::metal_detail::print_metal_info_auto_flags();
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
@@ -4631,7 +4632,7 @@ int serve(Session& ss) {
 #endif
     };
     const auto any_active_slot = [&]() -> bool {
-        return std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.active; });
+        return std::any_of(slots.begin(), slots.end(), [](const Slot& s) { return s.active || s.ul_wave_staged; });
     };
     const auto maybe_uma_reclaim_idle_kv = [&]() {
 #if defined(STRATA_GPU_METAL)
@@ -4651,7 +4652,7 @@ int serve(Session& ss) {
                 for (int s : ss.kept.free_pad_seqs({ss.kept.cur_gpu_seq()})) release_empty(s);
             } else {
                 for (size_t b = 0; b < slots.size(); ++b)
-                    if (!slots[b].active && slots[b].held.empty()) release_empty((int) b + 1);
+                    if (!slots[b].active && !slots[b].ul_wave_staged && slots[b].held.empty()) release_empty((int) b + 1);
             }
             bind_cur();
         }
@@ -4720,7 +4721,7 @@ int serve(Session& ss) {
         validate_bcok_slot(b);
         Slot& sl = slots[b];
         const int seq = slot_seq(b);
-        if (sl.active) emit_bdone(b, sl, fin);
+        if (sl.active || sl.ul_wave_staged) emit_bdone(b, sl, fin);
         reset_slot(sl);
         clear_slot_hybrid_state(b);
         if (seq >= 0) {
@@ -6214,7 +6215,9 @@ int serve(Session& ss) {
                 } else {
                     idle_pad_seqs.reserve(slots.size());
                     for (size_t b = 0; b < slots.size(); ++b) {
-                        if (!slots[b].active && slots[b].held.empty()) idle_pad_seqs.push_back((int) b + 1);
+                        if (!slots[b].active && !slots[b].ul_wave_staged && slots[b].held.empty()) {
+                            idle_pad_seqs.push_back((int) b + 1);
+                        }
                     }
                 }
             }
@@ -8393,7 +8396,7 @@ int serve(Session& ss) {
         } catch (const strata::poly::KvFull&) {
             size_t freed = 0;
             for (size_t b = 0; b < slots.size(); ++b) {
-                if (b != best && !slots[b].active) freed += reclaim_slot(b);
+                if (b != best && !slots[b].active && !slots[b].ul_wave_staged) freed += reclaim_slot(b);
             }
             engine.bind(0);
             bool copied = false;
@@ -8412,7 +8415,7 @@ int serve(Session& ss) {
                     engine.release_kv();
                 } catch (const std::exception&) {
                 }
-                if (!slots[best].active) {
+                if (!slots[best].active && !slots[best].ul_wave_staged) {
                     reclaim_slot(best);
                     engine.bind(0);
                 }
@@ -8451,6 +8454,57 @@ int serve(Session& ss) {
     };
     strata::poly::PromptBurstTracker prompt_burst{};
     Clock::time_point last_step_at = Clock::now();
+    const auto staged_ul_wave_count = [&]() -> int {
+        int n_st = 0;
+        for (const Slot& sl : slots)
+            if (sl.ul_wave_staged && !sl.stop) ++n_st;
+        return n_st;
+    };
+    const auto has_staged_ul_wave = [&]() -> bool { return staged_ul_wave_count() > 0; };
+    const auto ul_wave_elapsed_ms = [&]() -> double {
+        double max_ms = 0.0;
+        for (const Slot& sl : slots) {
+            if (sl.ul_wave_staged && !sl.stop) max_ms = std::max(max_ms, ms_since(sl.t0));
+        }
+        return max_ms;
+    };
+    const auto cancel_staged_slot = [&](size_t b) {
+        Slot& sl = slots[b];
+        if (!sl.ul_wave_staged) return;
+        sl.t0 = Clock::now();
+        end_slot(b, "cancel");
+    };
+    const auto sweep_staged_ul_wave = [&](bool only_stopped) {
+        bool cancelled = false;
+        for (size_t b = 0; b < slots.size(); ++b) {
+            Slot& sl = slots[b];
+            if (!sl.ul_wave_staged || (only_stopped && !sl.stop)) continue;
+            cancel_staged_slot(b);
+            cancelled = true;
+        }
+        if (cancelled) std::fflush(stdout);
+    };
+    const auto release_ul_wave = [&]() {
+        bool released_any = false;
+        bool changed = false;
+        for (size_t b = 0; b < slots.size(); ++b) {
+            Slot& sl = slots[b];
+            if (!sl.ul_wave_staged) continue;
+            changed = true;
+            if (sl.stop) {
+                cancel_staged_slot(b);
+                continue;
+            }
+            sl.ul_wave_staged = false;
+            std::printf("BT %zu %d\n", b, (int) sl.next);
+            sl.active = true;
+            sl.produced = 1;
+            sl.t0 = Clock::now();
+            released_any = true;
+        }
+        if (changed) std::fflush(stdout);
+        if (released_any) last_step_at = Clock::now();
+    };
     bool fair_step_due = false;
     const auto step_and_stamp = [&](int prefill_seq, bool allow_solo_loop = false) -> bool {
         const bool ok = step(prefill_seq, allow_solo_loop);
@@ -8539,7 +8593,7 @@ int serve(Session& ss) {
              })) {
             const int b = std::atoi(l.c_str() + 6);
             if (b >= 0 && b < (int) slots.size()) {
-                if (slots[(size_t) b].active) slots[(size_t) b].stop = true;
+                if (slots[(size_t) b].active || slots[(size_t) b].ul_wave_staged) slots[(size_t) b].stop = true;
                 else if (ss.kept.multi_gpu_enabled() && !slots[(size_t) b].first.empty()) unlock_bcok_slot((size_t) b);
             }
         }
@@ -8575,6 +8629,7 @@ int serve(Session& ss) {
             int to = -1;
             for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
             return (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active &&
+                    !slots[(size_t) to].ul_wave_staged &&
                     (admit < 0 || to == admit) && text && at < ids_n - 1 && ids_n - at >= yield_min) ? to : -1;
         };
         const auto run_between_step = [&](int pseq) {
@@ -8709,7 +8764,7 @@ int serve(Session& ss) {
         if (!slots.empty() && has_conv_disk) {
             for (size_t b = 0; b < slots.size(); ++b) {
                 const Slot& sl = slots[b];
-                if (sl.active) {
+                if (sl.active || sl.ul_wave_staged) {
                     ++out.skipped;
                     continue;
                 }
@@ -8801,7 +8856,16 @@ int serve(Session& ss) {
             hybrid_lone_streak = 0;
             hybrid_in_solo_df2 = false;
             fair_step_due = false;
-            if (!lines.pop_for(line, 250.0)) {
+            const bool staged_ul = has_staged_ul_wave();
+            const double rem_wait =
+                staged_ul ? std::max(1.0, ss.prefill_slice.ul_drain_config().wave_max_wait_ms - ul_wave_elapsed_ms())
+                          : 250.0;
+            const double pop_ms = staged_ul ? std::min(350.0, rem_wait) : 250.0;
+            if (!lines.pop_for(line, pop_ms)) {
+                if (has_staged_ul_wave()) {
+                    release_ul_wave();
+                    continue;
+                }
                 reclaim_stale_bcok_slots();
                 ss.drain_completed_prefix_saves();
                 ss.maybe_shrink_host_ram(false);
@@ -8828,8 +8892,17 @@ int serve(Session& ss) {
         if (trace_step && !line.empty()) flush_dec_wins();
         const double req_queue_wait_ms = lines.last_queue_wait_ms;
         std::vector<int32_t> bin_ids = lines.take_last_ids();
-        if (line == "QUIT") break;
+        if (line == "QUIT") {
+            sweep_staged_ul_wave(/*only_stopped=*/false);
+            break;
+        }
         if (line.empty()) continue;
+        if (has_staged_ul_wave() &&
+            (!strata::poly::ul_wave_cmd_keeps_staged(line.c_str(), line.size()) ||
+             (line.rfind("BSTOP ", 0) != 0 &&
+              ul_wave_elapsed_ms() >= ss.prefill_slice.ul_drain_config().wave_max_wait_ms))) {
+            release_ul_wave();
+        }
         if (strata::poly::DuplexSession::is_duplex_command(line)) {
             lines.clear_stale_stop(line);
             try { duplex.handle_command(line); } catch (const std::exception& e) {
@@ -8894,7 +8967,10 @@ int serve(Session& ss) {
             const int b = std::atoi(line.c_str() + 6);
             if (b >= 0 && b < (int) slots.size()) {
                 if (slots[(size_t) b].active) slots[(size_t) b].stop = true;
-                else if (ss.kept.multi_gpu_enabled() && !slots[(size_t) b].first.empty()) unlock_bcok_slot((size_t) b);
+                else if (slots[(size_t) b].ul_wave_staged) {
+                    cancel_staged_slot((size_t) b);
+                    std::fflush(stdout);
+                } else if (ss.kept.multi_gpu_enabled() && !slots[(size_t) b].first.empty()) unlock_bcok_slot((size_t) b);
             }
             continue;
         }
@@ -8975,9 +9051,11 @@ int serve(Session& ss) {
             const long b = std::strtol(line.c_str() + (img ? 6 : 5), &e1, 10);
             char* e2 = nullptr;
             const long long mn = std::strtoll(e1, &e2, 10);
-            if (b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || mn < 1 || e2 == e1) {
+            if (b < 0 || b >= (long) slots.size() || slots[(size_t) b].active ||
+                slots[(size_t) b].ul_wave_staged || mn < 1 || e2 == e1) {
                 std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", (int) slots.size());
                 std::fflush(stdout);
+                if (has_staged_ul_wave()) release_ul_wave();
                 continue;
             }
             if (!slots[(size_t) b].first.empty() || count_pending_bcok() == 0) co_due -= co_due > 0;
@@ -9411,9 +9489,18 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        struct UlWaveReleaseOnExit {
+            bool armed = true;
+            const bool& failed_ref;
+            decltype(release_ul_wave)& rel_fn;
+            ~UlWaveReleaseOnExit() {
+                if (armed && !failed_ref) rel_fn();
+            }
+        } ul_wave_err_guard{true, failed, release_ul_wave};
         bool req_prefill_only = false;
         bool req_ephemeral = false;
         bool req_commit_end = false;
+        bool req_ul_wave = false;
         std::vector<uint64_t> img_keys;
         int req_cvec = 1;
         std::vector<int64_t> extra_marks;
@@ -9428,7 +9515,7 @@ int serve(Session& ss) {
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
                        &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end, &req_is_bg,
-                       &req_pos3d_spec) ||
+                       &req_pos3d_spec, &req_ul_wave) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
@@ -9443,7 +9530,7 @@ int serve(Session& ss) {
         if (trace_step && current_req_id.empty()) {
             current_req_id = "req-" + std::to_string(++trace_req_seq);
         }
-        if (req_prefill_only && writing()) {
+        if (req_prefill_only && any_active_slot()) {
             std::printf("ERR prefill=1 requires all --batch slots to be idle\n");
             std::fflush(stdout);
             continue;
@@ -9569,6 +9656,13 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 continue;
             }
+            sweep_staged_ul_wave(/*only_stopped=*/true);
+            if (has_staged_ul_wave()) {
+                pictures.release_views();
+                std::printf("ERR cvec change requires all --batch slots to be idle\n");
+                std::fflush(stdout);
+                continue;
+            }
             // A cvec switch makes every held KV/GDN state stale, not just the current conversation: parked,
             // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all,
             // re-bind the .bcs disk-tier identity, and reset every GPU sequence before changing the device
@@ -9622,7 +9716,7 @@ int serve(Session& ss) {
             ss.bco_logits_pool.recycle_all(fused_co_logits);
             if (co_used.empty()) return;
             for (const CoReq* c : co_used) {
-                if (!slots[(size_t) c->slot].active &&
+                if (!slots[(size_t) c->slot].active && !slots[(size_t) c->slot].ul_wave_staged &&
                     (!ss.kept.multi_gpu_enabled() || slots[(size_t) c->slot].seq >= 0)) {
                     try { end_slot((size_t) c->slot); } catch (...) {}
                 }
@@ -9646,6 +9740,15 @@ int serve(Session& ss) {
         }
         req_ul_drain.reset();
         strata::poly::ScopedPtrBind<const std::vector<CoReq>> bind_active_co_set{active_co_set, &co_set};
+        sweep_staged_ul_wave(/*only_stopped=*/true);
+        if (has_staged_ul_wave() &&
+            (ahead || strata::poly::ul_wave_bgen_should_release_before_read(
+                 ss.prefill_slice.ul_drain_config(), staged_ul_wave_count(), ul_wave_elapsed_ms(),
+                 all_cached_now(), req_is_bg, req_no_preempt, req_prefill_only, req_ephemeral,
+                 !decision.ids.empty(), !pictures.at.empty(), !co_set.empty(), n,
+                 has_short_waiter_for(n, &co_set)))) {
+            release_ul_wave();
+        }
         if (const auto& ucfg = ss.prefill_slice.ul_drain_config();
             !ahead && !req_prefill_only && admit >= 0 && ucfg.enabled &&
             writing() && all_cached_now() && !lines.stop.load() && g_sig_quit == 0 &&
@@ -9665,10 +9768,15 @@ int serve(Session& ss) {
                     [&]() { ss.maybe_shrink_host_ram(false); });
                 req_ul_drain.ms_used += dr.elapsed_ms;
                 req_ul_drain.steps_used += dr.steps;
-                if (dr.step_failed) { pictures.release_views(); return 1; }
+                if (dr.step_failed) { ul_wave_err_guard.armed = false; pictures.release_views(); return 1; }
                 if (trace_step && dr.steps > 0) flush_dec_wins();
             }
         }
+        const bool arm_ul_wave = !engine.basinkv_paged() && strata::poly::should_arm_ul_wave_stage(
+            ss.prefill_slice.ul_drain_config(), slots.size(), staged_ul_wave_count(), ul_wave_elapsed_ms(),
+            req_ul_wave, writing(), all_cached_now(), req_is_bg, req_no_preempt, ahead, !co_set.empty(),
+            req_prefill_only, req_ephemeral, !decision.ids.empty(), !pictures.at.empty(), admit, admit_max,
+            n, has_short_waiter_for(n, &co_set));
         const strata::poly::Stats before = engine.stats();
         const bool was_bgen = admit >= 0;
         const bool was_writing_at_bgen_start = was_bgen && writing();
@@ -9850,6 +9958,7 @@ int serve(Session& ss) {
                             if (bco_warm_resume_en && ss.kept.multi_gpu_enabled()) {
                                 for (const CoReq& c : co_set) {
                                     if (c.slot == admit || slots[(size_t) c.slot].active ||
+                                        slots[(size_t) c.slot].ul_wave_staged ||
                                         (int64_t) c.ids.size() + 1 > engine.max_context() || c.ids.size() < 2 ||
                                         std::any_of(planned.begin(), planned.end(),
                                                     [&](const PlannedCo& u) { return u.req->slot == c.slot; }))
@@ -9891,6 +10000,7 @@ int serve(Session& ss) {
                             }
                             auto consider_co = [&](const CoReq& c, bool shared_only) {
                                 if (c.slot == admit || slots[(size_t) c.slot].active ||
+                                    slots[(size_t) c.slot].ul_wave_staged ||
                                     (int64_t) c.ids.size() + 1 > engine.max_context() ||
                                     std::any_of(planned.begin(), planned.end(),
                                                 [&](const PlannedCo& u) { return u.req->slot == c.slot; }))
@@ -10112,6 +10222,7 @@ int serve(Session& ss) {
                                 seen_slots.reserve(co_set.size());
                                 for (const CoReq& c : co_set) {
                                     if (c.slot == admit || slots[(size_t) c.slot].active ||
+                                        slots[(size_t) c.slot].ul_wave_staged ||
                                         (int64_t) c.ids.size() + 1 > engine.max_context() ||
                                         std::find(seen_slots.begin(), seen_slots.end(), c.slot) != seen_slots.end()) {
                                         continue;
@@ -10163,6 +10274,7 @@ int serve(Session& ss) {
                         int64_t co_rows = lead_first_m;
                         for (const CoReq& c : co_set) {
                             if (c.slot == admit || slots[(size_t) c.slot].active ||
+                                slots[(size_t) c.slot].ul_wave_staged ||
                                 (int64_t) c.ids.size() + 1 > engine.max_context() ||
                                 std::any_of(co_used.begin(), co_used.end(),
                                             [&](const CoReq* u) { return u->slot == c.slot; }))
@@ -10383,7 +10495,7 @@ int serve(Session& ss) {
                         emitted_any = true;
                         first = t;
                         ++produced_so_far;
-                        std::printf("T %d\n", (int) t);
+                        if (!arm_ul_wave) std::printf("T %d\n", (int) t);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         emitted_any = true;
@@ -10913,8 +11025,21 @@ int serve(Session& ss) {
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
-        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0%s\n", (long long) r.produced, n,
-                    r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
+        const bool badm_can_continue = admit >= 0 && !fused_admit_failed &&
+                                       std::strcmp(r.finish, "length") == 0 && first >= 0 &&
+                                       admit_max > 1 && n + 2 <= engine.max_context();
+        const bool stage_this_ul_wave = strata::poly::should_commit_ul_wave_stage(
+            ss.prefill_slice.ul_drain_config(), staged_ul_wave_count(), ul_wave_elapsed_ms(),
+            arm_ul_wave, badm_can_continue, r.read, all_cached_now(),
+            has_short_waiter_for(n, &co_set), r.gave_way >= 0,
+            lines.stop.load() || g_sig_quit != 0);
+        if (arm_ul_wave && !stage_this_ul_wave && first >= 0 && r.produced > 0) {
+            std::printf("T %d\n", (int) first);
+        }
+        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0%s\n",
+                    (long long) (stage_this_ul_wave ? 0 : r.produced), n,
+                    r.prompt_ms, stage_this_ul_wave ? 0.0 : r.decode_ms, r.finish,
+                    (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read,
                     reader_metrics_tail(engine, /*allow_sync=*/true).c_str());
         std::fflush(stdout);
@@ -11001,6 +11126,7 @@ int serve(Session& ss) {
                         end_slot((size_t) admit);
                         badm_goes_on = false;
                     } else {
+                        ul_wave_err_guard.armed = false;
                         std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                         std::printf("ERR %s\n", e.what());
                         std::fflush(stdout);
@@ -11057,6 +11183,7 @@ int serve(Session& ss) {
                         } catch (const std::exception& e) {
                             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                             if (!paged_error(e)) {
+                                ul_wave_err_guard.armed = false;
                                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                                 std::printf("ERR %s\n", e.what());
                                 std::fflush(stdout);
@@ -11115,6 +11242,7 @@ int serve(Session& ss) {
                             ss.bco_logits_pool.recycle_all(first_logits);
                             drop_co.clear();
                         } else {
+                            ul_wave_err_guard.armed = false;
                             std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                             std::printf("ERR %s\n", e.what());
                             std::fflush(stdout);
@@ -11159,10 +11287,17 @@ int serve(Session& ss) {
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
             if (badm_goes_on) {
-                sl.active = true;
+                if (stage_this_ul_wave) {
+                    sl.ul_wave_staged = true;
+                    sl.active = false;
+                    sl.produced = 0;
+                } else {
+                    sl.ul_wave_staged = false;
+                    sl.active = true;
+                    sl.produced = 1;
+                }
                 sl.df2_draft_n = 0;
                 sl.next = first;
-                sl.produced = 1;
                 sl.windows = 0;
                 sl.max_new = admit_max;
                 sl.drafts_off = sl.drafts_acc = 0;
@@ -11184,11 +11319,20 @@ int serve(Session& ss) {
             if (req_co_wait) co_due = std::max<size_t>(co_due, 1);
             std::printf("BADM %d %d\n", admit, badm_goes_on ? 1 : 0);
             std::fflush(stdout);
-            if (!was_writing_at_bgen_start && badm_goes_on) {
+            if (!was_writing_at_bgen_start && badm_goes_on && !stage_this_ul_wave) {
                 last_step_at = Clock::now();
             }
             admit = -1;
             drain_bstop_active();   // a BSTOP that came while it was admitted stops it now (or is dropped)
+        }
+        ul_wave_err_guard.armed = false;
+        {
+            Conversations<Engine>::ScopedProtectGpuSeq protect_cur_post_badm(ss.kept, ss.kept.cur_gpu_seq());
+            if (stage_this_ul_wave && badm_goes_on) {
+                sweep_staged_ul_wave(/*only_stopped=*/true);
+            } else {
+                release_ul_wave();
+            }
         }
         if (r.deferred_on_prefill_done && capture_prefix && r.gave_way < 0 &&
             std::strcmp(r.finish, "cancel") != 0) {
@@ -11209,6 +11353,7 @@ int serve(Session& ss) {
             saved = Clock::now();
         }
     }
+    sweep_staged_ul_wave(/*only_stopped=*/false);
     duplex.close_quiet();
     {
         bool has_disk_store_at_exit = false;
